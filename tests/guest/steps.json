@@ -1,0 +1,10 @@
+[
+  {"frame": 10, "run": "image.adjustments.invert"},
+  {"frame": 16, "screenshot": "/RAM/pc/steps-a.png"},
+  {"frame": 18, "pick": ["/RAM/pc/gui-saved.psd"], "run": "file.saveAs"},
+  {"frame": 30, "run": "edit.undo"},
+  {"frame": 34, "run": "edit.redo"},
+  {"frame": 38, "run": "file.save"},
+  {"frame": 50, "screenshot": "/RAM/pc/steps-b.png"},
+  {"frame": 54, "quit": true}
+]

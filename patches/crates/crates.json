@@ -1,17 +1,21 @@
 {
-  "comment": "crates.io crates built from a patched copy. checksum: the Cargo.lock checksum of the registry archive; tree_sha256: scripts/pc.py tree hash of the patched copy, recorded after review.",
+  "comment": "crates.io crates built from a patched copy. `shared`: crates of the shared set in the pinned Craft tools (egui-aros tools/craft/crates), with their checksums and patched-tree hashes there. `crates`: this port's own.",
+  "shared": [
+    "rayon-core-1.13.0",
+    "parking_lot_core-0.9.12",
+    "getrandom-0.2.17",
+    "getrandom-0.3.4",
+    "getrandom-0.4.3",
+    "filetime-0.2.29",
+    "ring-0.17.14",
+    "tar-0.4.46"
+  ],
   "crates": [
     {
-      "name": "rayon-core",
-      "version": "1.13.0",
-      "checksum": "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91",
-      "tree_sha256": "edf8afea24379d2b2b21f83d9e8666a8298b9855d97f58bfeb3555350a6c8200"
-    },
-    {
-      "name": "parking_lot_core",
-      "version": "0.9.12",
-      "checksum": "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1",
-      "tree_sha256": "ff637e8e25c844311983b6ee38b381681298d1004fd5c7bab5680e1fbff6481a"
+      "name": "tempfile",
+      "version": "3.27.0",
+      "checksum": "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd",
+      "tree_sha256": "e990e29842145578de24e30518a7440b0344c162d0327d37b15f4ca9b7a1d530"
     }
   ]
 }

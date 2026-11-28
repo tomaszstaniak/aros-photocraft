@@ -1,0 +1,24 @@
+.KEY RUNDIR/A
+.BRA [
+.KET ]
+; The installed PhotoCraft in RAM:pk used twice: the scripted session on layered-64x48.psd
+; (invert, Save As, undo, redo, Save, quit), its file read back by the CLI, then a start without
+; a file.
+FailAt 21
+SetEnv RUST_LOG info
+RAM:pk/PhotoCraft/photocraft-cli --version >[RUNDIR]/cli-version.txt
+Echo $RC >[RUNDIR]/cli-version.rc
+RAM:pk/PhotoCraft/PhotoCraft --version >[RUNDIR]/gui-version.txt
+RAM:pk/PhotoCraft/PhotoCraft --window 900x600 --test-steps RAM:ctest/steps-pkg.json RAM:ctest/layered-64x48.psd
+Echo $RC >[RUNDIR]/gui.rc
+RAM:pk/PhotoCraft/photocraft-cli info RAM:ctest/pkg-saved.psd >[RUNDIR]/saved-info.txt
+Echo $RC >[RUNDIR]/saved-info.rc
+Copy RAM:ctest/pkg-saved.psd [RUNDIR]/pkg-saved.psd
+RAM:pk/PhotoCraft/PhotoCraft --window 900x600 --test-steps RAM:ctest/steps-pkg2.json
+Echo $RC >[RUNDIR]/gui2.rc
+List RAM:pk/PhotoCraft/PhotoCraftData ALL >[RUNDIR]/data.txt
+Copy RAM:pk/PhotoCraft/PhotoCraftData/PhotoCraft.log [RUNDIR]/PhotoCraft.log
+Copy RAM:pk/PhotoCraft/PhotoCraftData/preferences.json [RUNDIR]/preferences.json
+Copy RAM:pk/PhotoCraft/BUILD.txt [RUNDIR]/BUILD.txt
+Copy RAM:ctest/pkg-a.png [RUNDIR]/pkg-a.png
+Copy RAM:ctest/pkg-b.png [RUNDIR]/pkg-b.png

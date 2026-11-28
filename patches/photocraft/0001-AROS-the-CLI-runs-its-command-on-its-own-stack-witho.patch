@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tomaszstaniak <68373859+tomaszstaniak@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 09:55:14 +0100
+Subject: [PATCH] AROS: the CLI runs its command on its own stack, without DOS
+ requesters, and ends rayon's pool
+
+An AROS program runs on the stack of whatever starts it: 40,960 bytes in an
+AROS One Shell. photocraft-cli --version already overran it (Software
+Failure, stack extends out of range, on x86_64 ABIv11). The command now
+runs on a thread with a 16 MiB stack and its exit code comes back to the
+main task. DOS volume requesters for Unix-style probes are turned off, and
+rayon's global pool is ended before exit, since AROS's pthread library
+joins every thread in its exit handler. PHOTOCRAFT_LOG_TASKS lists the
+threads still present at exit.
+---
+ apps/photocraft-cli/Cargo.toml  |  7 ++++++
+ apps/photocraft-cli/src/main.rs | 41 +++++++++++++++++++++++++++++++--
+ 2 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/apps/photocraft-cli/Cargo.toml b/apps/photocraft-cli/Cargo.toml
+index 059e53eb3969c4542a15cdb2d67e7cf4f3b7e81e..f4c0cb174ccc046172d1570de9bdabf2612185fa 100644
+--- a/apps/photocraft-cli/Cargo.toml
++++ b/apps/photocraft-cli/Cargo.toml
+@@ -42,6 +42,13 @@ serde_json = { workspace = true }
+ thiserror = { workspace = true }
+ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+ 
++# The patched rayon-core (see the AROS port's crate patches) can end the global pool's threads,
++# which AROS's pthread library otherwise waits for forever when the program exits. Program start
++# on AROS (from the egui-aros repository, without egui), supplied by the port's build.
++[target.'cfg(target_os = "aros")'.dependencies]
++rayon-core = "1.13"
++aros-startup = "0.1"
++
+ [dev-dependencies]
+ serde = { workspace = true }
+ tempfile = "3"
+diff --git a/apps/photocraft-cli/src/main.rs b/apps/photocraft-cli/src/main.rs
+index 6e21c2ac445e57cacd14e1d23a9be3082ea74501..3a5c2c643176c22b23635c9544ddfba5aedc3d6a 100644
+--- a/apps/photocraft-cli/src/main.rs
++++ b/apps/photocraft-cli/src/main.rs
+@@ -1,10 +1,47 @@
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+ 
++/// The command thread's stack on AROS (see `main`).
++#[cfg(target_os = "aros")]
++const AROS_STACK: usize = 16 << 20;
++
+ fn main() {
+     // May re-execute this process with glibc tuned to return freed document memory (#8743).
+     photocraft_engine::malloc_tuning::apply();
++    // AROS: Unix-style probes (chrono's /etc/localtime for local time, the /etc and /usr font
++    // folders) name volumes that do not exist; DOS answers them with an error instead of an
++    // "insert volume" requester that stops the command until someone answers it.
++    #[cfg(target_os = "aros")]
++    aros_startup::quiet_dos();
++    #[cfg(not(target_os = "aros"))]
++    let code = cli_main();
++    // An AROS program runs on the stack of whatever starts it: 40,960 bytes in an AROS One Shell,
++    // and whatever an MCP client's process creation gives. Decoding, compositing and encoding
++    // overrun that, and the overrun takes the system down with it. The command runs on a thread
++    // with its own stack, so no caller has to know the size; the exit code comes back to the main
++    // task, because ending the process from another thread crashes on AROS.
++    #[cfg(target_os = "aros")]
++    let code = std::thread::Builder::new()
++        .name("photocraft-cli".into())
++        .stack_size(AROS_STACK)
++        .spawn(cli_main)
++        .map_err(|e| eprintln!("photocraft-cli: {e}"))
++        .and_then(|worker| worker.join().map_err(|_| eprintln!("photocraft-cli: the command panicked")))
++        .unwrap_or(1);
++    // AROS's pthread library joins every thread in its exit handler; rayon's idle global workers
++    // never end by themselves, so a command that used them could not exit.
++    #[cfg(target_os = "aros")]
++    rayon_core::terminate_global_thread_pool();
++    // PHOTOCRAFT_LOG_TASKS: the threads still there, so one that keeps the exit waiting can be named.
++    #[cfg(target_os = "aros")]
++    if std::env::var_os("PHOTOCRAFT_LOG_TASKS").is_some() {
++        let threads: Vec<String> = aros_startup::task_names().into_iter().filter(|t| t.starts_with("pthread")).collect();
++        eprintln!("photocraft-cli: threads at exit: {}", if threads.is_empty() { "none".to_owned() } else { threads.join(", ") });
++    }
++    std::process::exit(code);
++}
++
++fn cli_main() -> i32 {
+     // `args_os`, not `args`: a non-Unicode argument (a Latin-1 file name on Linux) must reach clap,
+     // not panic before anything is printed (issue #1108).
+-    let code = photocraft_cli::run(std::env::args_os().skip(1), &mut std::io::stdout(), &mut std::io::stderr());
+-    std::process::exit(code);
++    photocraft_cli::run(std::env::args_os().skip(1), &mut std::io::stdout(), &mut std::io::stderr())
+ }

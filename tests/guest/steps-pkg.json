@@ -1,0 +1,9 @@
+[
+  {"frame": 10, "run": "image.adjustments.invert"},
+  {"frame": 14, "pick": ["/RAM/ctest/pkg-saved.psd"], "run": "file.saveAs"},
+  {"frame": 26, "run": "edit.undo"},
+  {"frame": 30, "run": "edit.redo"},
+  {"frame": 34, "run": "file.save"},
+  {"frame": 46, "screenshot": "/RAM/ctest/pkg-a.png"},
+  {"frame": 50, "quit": true}
+]

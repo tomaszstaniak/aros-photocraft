@@ -1,0 +1,883 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tomaszstaniak <68373859+tomaszstaniak@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 09:55:14 +0100
+Subject: [PATCH] AROS host: PhotoCraft in an Intuition window through
+ egui-aros
+
+apps/photocraft-aros runs the desktop app's interface (PhotocraftApp, an
+eframe::App) with egui-aros instead of eframe's own window, driven through
+eframe::Frame::_new_kittest(): the CPU renderer or OpenGL (CPU/AUTO/GPU,
+--gui-renderer or the GUI_RENDERER ToolType), ASL requesters through
+rfd, the system clipboard through arboard (both egui-aros' AROS versions),
+a 16 MiB start-up stack, settings, presets, recovery data and
+PhotoCraft.log in PhotoCraftData beside the program (as PhotoCraft 0.7.0
+for AROS kept them), --screenshot, --test-steps and a frame summary in the
+log. The document is composited by the CPU.
+
+ui-egui on AROS: eframe without AccessKit (wgpu stays for the types the
+GPU canvas names) and without craft-update.
+---
+ apps/photocraft-aros/Cargo.toml      |  48 +++
+ apps/photocraft-aros/src/main.rs     | 476 +++++++++++++++++++++++++++
+ apps/photocraft-aros/src/services.rs | 277 ++++++++++++++++
+ crates/ui-egui/Cargo.toml            |  15 +-
+ 4 files changed, 814 insertions(+), 2 deletions(-)
+ create mode 100644 apps/photocraft-aros/Cargo.toml
+ create mode 100644 apps/photocraft-aros/src/main.rs
+ create mode 100644 apps/photocraft-aros/src/services.rs
+
+diff --git a/apps/photocraft-aros/Cargo.toml b/apps/photocraft-aros/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..36c347bf9c30f03b065025fab2a26290570482db
+--- /dev/null
++++ b/apps/photocraft-aros/Cargo.toml
+@@ -0,0 +1,48 @@
++[package]
++name = "photocraft-aros"
++description = "PhotoCraft on AROS: the egui interface in an Intuition window, through egui-aros"
++version.workspace = true
++edition.workspace = true
++license.workspace = true
++publish = false
++
++# The window, input, renderers, requesters, clipboard, character set and start-up data come
++# from egui-aros (shared by the Craft AROS ports); this crate has no `unsafe` code of its own.
++# Not the workspace lints: their `forbid(unsafe_code)` also rejects the start-up stack record
++# that aros-startup's minimum_stack! macro writes.
++
++[lints.clippy]
++dbg_macro = "warn"
++todo = "warn"
++
++[[bin]]
++name = "PhotoCraft"
++path = "src/main.rs"
++
++[dependencies]
++photocraft-ui-egui = { workspace = true }
++photocraft-engine = { workspace = true }
++photocraft-io = { workspace = true }
++photocraft-format = { workspace = true }
++photocraft-codecs = { workspace = true }
++photocraft-doc = { workspace = true }
++photocraft-raster = { workspace = true }
++photocraft-text = { workspace = true }
++# The app is an eframe::App; egui-aros runs it (see main.rs).
++eframe = { workspace = true }
++egui = { workspace = true }
++# Built from a pinned egui-aros commit with its crate patches: see the port's scripts/craft.py.
++# OpenGL is compiled in and chosen at run time (CPU, AUTO or GPU).
++egui-aros = { version = "0.1", features = ["asl", "glow"] }
++# Its minimum_stack! macro (egui_aros::startup is the same crate).
++aros-startup = "0.1"
++# File requesters and the clipboard: egui-aros' AROS versions of these two crates.
++rfd = { workspace = true }
++arboard = "3.7"
++serde_json = { workspace = true }
++log = { workspace = true }
++
++# The patched rayon-core (see the port's crate patches) can end the global pool's threads, which
++# AROS's pthread library otherwise waits for forever when the program exits.
++[target.'cfg(target_os = "aros")'.dependencies]
++rayon-core = "1.13"
+diff --git a/apps/photocraft-aros/src/main.rs b/apps/photocraft-aros/src/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..073818852079ad86c398c9282c28e3cd98d6a491
+--- /dev/null
++++ b/apps/photocraft-aros/src/main.rs
+@@ -0,0 +1,476 @@
++//! PhotoCraft on AROS.
++//!
++//! The desktop app's interface (`photocraft-ui-egui`, an `eframe::App`) runs in an Intuition window
++//! through egui-aros: winit and egui-winit for the window and input, the CPU renderer or OpenGL
++//! for the pixels (chosen at run time: `--gui-renderer`, ToolType `GUI_RENDERER`), ASL for files
++//! (rfd on AROS is egui-aros' ASL version), the system clipboard for text and pictures. The
++//! engine, documents and file formats are the same as on the other platforms; this file follows
++//! the desktop app's start (apps/photocraft/src/main.rs). Not here: the single-instance hand-off,
++//! the control port (`--control`), the GPU canvas (wgpu has no AROS backend), printing, the
++//! update check and the external SVG editor.
++//!
++//! Settings, presets, the log and crash-recovery data are kept in `PhotoCraftData` beside the
++//! program (`PHOTOCRAFT_CONFIG_DIR` names another folder).
++//!
++//! `--screenshot <file>` writes the window's pixels after `--screenshot-frames` frames (20 by
++//! default) and quits; `--test-steps <file.json>` runs commands at given frames. Both are test
++//! aids for systems where the window cannot be watched or driven reliably.
++#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
++
++mod services;
++
++use std::path::PathBuf;
++use std::sync::Mutex;
++use std::time::Duration;
++
++use eframe::App as _;
++use egui_aros::{launch, startup};
++use photocraft_engine::Session;
++use photocraft_ui_egui::PhotocraftApp;
++
++/// The release name packaging gives (`--version`, the log), else the crate version.
++const RELEASE: &str = match option_env!("PHOTOCRAFT_RELEASE") {
++    Some(r) => r,
++    None => env!("CARGO_PKG_VERSION"),
++};
++const TARGET: &str = match option_env!("PHOTOCRAFT_BUILD_TARGET") {
++    Some(t) => t,
++    None => "aros",
++};
++
++const USAGE: &str = "\
++PhotoCraft for AROS
++
++Usage: PhotoCraft [--gui-renderer CPU|AUTO|GPU] [--window <w>x<h>]
++                  [--screenshot <file.png> [--screenshot-frames <n>]] [--test-steps <file.json>] [FILE...]
++
++  --version, -V   print the version and exit
++";
++
++struct Logger;
++
++impl log::Log for Logger {
++    fn enabled(&self, metadata: &log::Metadata) -> bool {
++        metadata.level() <= log::max_level()
++    }
++
++    fn log(&self, record: &log::Record) {
++        if self.enabled(record.metadata()) {
++            log_line(&format!("{} {}: {}", record.level(), record.target(), record.args()));
++        }
++    }
++
++    fn flush(&self) {}
++}
++
++static LOGGER: Logger = Logger;
++
++/// The log file: `PHOTOCRAFT_LOG` if set, else `PhotoCraft.log` in the data folder. A program
++/// started from Workbench has no console, and the AROS Shell cannot redirect a command's error
++/// output, so a failure would otherwise leave nothing to read. Shell starts also print it.
++static LOG_FILE: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
++static SHELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
++
++fn log_line(line: &str) {
++    use std::io::Write;
++    let file = LOG_FILE.get_or_init(|| {
++        let path = std::env::var_os("PHOTOCRAFT_LOG")
++            .filter(|p| !p.is_empty())
++            .map(PathBuf::from)
++            .or_else(|| services::config_dir().map(|d| d.join("PhotoCraft.log")))?;
++        std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(Mutex::new)
++    });
++    if let Some(file) = file {
++        let mut file = file.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        let _ = writeln!(file, "photocraft: {line}");
++        let _ = file.flush();
++    }
++    if SHELL.load(std::sync::atomic::Ordering::Relaxed) || file.is_none() {
++        let _ = writeln!(std::io::stderr(), "photocraft: {line}");
++    }
++}
++
++fn install_logger() {
++    let level = match std::env::var("RUST_LOG").ok().as_deref().map(str::trim) {
++        Some("trace") => log::LevelFilter::Trace,
++        Some("debug") => log::LevelFilter::Debug,
++        Some("warn") => log::LevelFilter::Warn,
++        Some("error") => log::LevelFilter::Error,
++        Some("off") => log::LevelFilter::Off,
++        _ => log::LevelFilter::Info,
++    };
++    let default_hook = std::panic::take_hook();
++    std::panic::set_hook(Box::new(move |info| {
++        log::error!("PhotoCraft internal error: {info}");
++        default_hook(info);
++    }));
++    if log::set_logger(&LOGGER).is_ok() {
++        log::set_max_level(level);
++    }
++}
++
++struct Options {
++    files: Vec<String>,
++    window: Option<(i32, i32)>,
++    screenshot: Option<String>,
++    screenshot_frames: u64,
++    test_steps: Vec<Step>,
++}
++
++/// One step of `--test-steps`: at frame `frame`, run a command as the menus do (`run`, with
++/// optional `params`), open a file (`open`), answer the next file dialog (`pick`, a list of
++/// names), take a screenshot or quit. Each step is logged.
++#[derive(Debug)]
++struct Step {
++    frame: u64,
++    run: Option<String>,
++    params: serde_json::Value,
++    open: Option<String>,
++    pick: Option<Vec<String>>,
++    screenshot: Option<String>,
++    quit: bool,
++}
++
++fn read_steps(path: &str) -> Result<Vec<Step>, String> {
++    let text = std::fs::read_to_string(path).map_err(|e| format!("--test-steps {path}: {e}"))?;
++    let list: Vec<serde_json::Value> = serde_json::from_str(&text).map_err(|e| format!("--test-steps {path}: {e}"))?;
++    let mut steps = Vec::new();
++    for v in list {
++        let frame = v.get("frame").and_then(serde_json::Value::as_u64).ok_or_else(|| format!("--test-steps: a step without a frame: {v}"))?;
++        let text = |k: &str| v.get(k).and_then(serde_json::Value::as_str).map(str::to_owned);
++        steps.push(Step {
++            frame,
++            run: text("run"),
++            params: v.get("params").cloned().unwrap_or(serde_json::Value::Null),
++            open: text("open"),
++            pick: v.get("pick").and_then(serde_json::Value::as_array).map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_owned)).collect()),
++            screenshot: text("screenshot"),
++            quit: v.get("quit").and_then(serde_json::Value::as_bool).unwrap_or(false),
++        });
++    }
++    steps.sort_by_key(|s| s.frame);
++    Ok(steps)
++}
++
++/// The Shell arguments after the renderer choice was taken out. Document names are resolved by
++/// DOS now, in the directory they were typed in (volumes, assigns, relative names, `/` parents).
++fn parse_args(args: Vec<String>) -> Result<Option<Options>, String> {
++    let mut o = Options { files: Vec::new(), window: None, screenshot: None, screenshot_frames: 20, test_steps: Vec::new() };
++    let mut args = args.into_iter();
++    while let Some(a) = args.next() {
++        match a.as_str() {
++            "--help" | "-h" => {
++                println!("{USAGE}\n{}", launch::HELP);
++                return Ok(None);
++            }
++            "--version" | "-V" => {
++                println!("PhotoCraft {RELEASE} for AROS ({TARGET})");
++                return Ok(None);
++            }
++            "--control" => return Err("--control: the control port is not available on AROS".to_owned()),
++            "--window" => {
++                let v = args.next().unwrap_or_default();
++                let size = v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
++                o.window = Some(size.ok_or_else(|| format!("--window: \"{v}\" is not <width>x<height>"))?);
++            }
++            "--screenshot" => o.screenshot = args.next(),
++            "--test-steps" => o.test_steps = read_steps(&args.next().unwrap_or_default())?,
++            "--screenshot-frames" => {
++                let v = args.next().unwrap_or_default();
++                o.screenshot_frames = v.parse().map_err(|_| format!("--screenshot-frames: \"{v}\" is not a number"))?;
++            }
++            "--" => {
++                for name in args.by_ref() {
++                    o.files.push(resolve(&name)?);
++                }
++            }
++            s if s.starts_with("--") => return Err(format!("unknown option \"{s}\"; see --help")),
++            name => o.files.push(resolve(name)?),
++        }
++    }
++    Ok(Some(o))
++}
++
++fn resolve(name: &str) -> Result<String, String> {
++    startup::absolute(name).map(|p| p.to_string_lossy().into_owned()).map_err(|e| format!("{name}: {e}"))
++}
++
++/// Stops with `message`: on the console and, for a Workbench start, in a requester.
++fn fail(message: &str) -> std::process::ExitCode {
++    startup::show_error("PhotoCraft", message);
++    std::process::ExitCode::from(20)
++}
++
++// The main task's stack: a Shell start gives the program the Shell's (40,960 bytes on AROS One),
++// which the window loop overruns; the start-up code runs the program on 16 MiB instead.
++aros_startup::minimum_stack!(16 << 20);
++
++fn main() -> std::process::ExitCode {
++    // Unix-style probes (fonts, /etc/localtime) must not open "insert volume" requesters.
++    startup::quiet_dos();
++    // ABIv11's C library keeps one saved directory for the whole process and restores it on the
++    // main task at exit; whichever task changes directory first decides what is saved. This
++    // chdir, before any worker can make one, keeps the main task's own (Workbench start) lock.
++    if let Err(e) = std::env::set_current_dir(".") {
++        return fail(&format!("cannot keep the start directory: {e}"));
++    }
++    let start = match startup::startup(&[launch::KEY]) {
++        Ok(s) => s,
++        Err(e) => return fail(&e),
++    };
++    SHELL.store(!start.workbench, std::sync::atomic::Ordering::Relaxed);
++    install_logger();
++    let mut args: Vec<String> = if start.workbench { Vec::new() } else { std::env::args().skip(1).collect() };
++    let env = std::env::var("GUI_RENDERER").ok();
++    let choice = match launch::choose(&mut args, &start.tooltypes, env.as_deref(), egui_aros::RendererRequest::Auto) {
++        Ok(c) => c,
++        Err(e) => return fail(&e),
++    };
++    let mut options = match parse_args(args) {
++        Ok(Some(o)) => o,
++        Ok(None) => return std::process::ExitCode::SUCCESS,
++        Err(e) => return fail(&e),
++    };
++    options.files.extend(start.files);
++    log::info!("PhotoCraft {RELEASE} for AROS ({TARGET}); start from {}", if start.workbench { "Workbench" } else { "Shell" });
++    match services::config_dir() {
++        Some(dir) => {
++            if let Err(e) = std::fs::create_dir_all(&dir) {
++                log::warn!("cannot create the data folder {}: {e}", dir.display());
++            }
++            log::info!("settings, presets and crash recovery in {}", dir.display());
++        }
++        None => log::warn!("no data folder (the program's drawer was not found): nothing is kept"),
++    }
++    log::info!("GUI_RENDERER requested {} (from {})", launch::request_name(choice.request), choice.source.name());
++    // The system font scan runs off the window's task (see the desktop app).
++    photocraft_ui_egui::type_tool::warm_fonts();
++    let code = run(options, choice);
++    // AROS's pthread library joins every thread, detached ones included, in its exit handler; the
++    // idle workers of rayon's global pool never end by themselves. Nothing uses it after this.
++    #[cfg(target_os = "aros")]
++    rayon_core::terminate_global_thread_pool();
++    log::info!("shutdown: exit({code})");
++    std::process::ExitCode::from(code)
++}
++
++fn new_app(ctx: &egui::Context, options: &Options, pick: services::PickOverride) -> PhotocraftApp {
++    PhotocraftApp::install_type_reset_hooks(ctx);
++    let mut app = PhotocraftApp::new(Session::new(), services::aros(pick));
++    app.integrated_titlebar = false;
++    app.custom_titlebar = false;
++    // Long commands and file opens run as background jobs with progress and Cancel.
++    app.background_jobs = std::env::var_os("PHOTOCRAFT_INLINE_JOBS").is_none();
++    app.services.preset_store = services::presets_dir().map(photocraft_engine::preset_store::open_dir_async);
++    let info = &mut app.perf.gpu_info;
++    info.preference = "cpu".into();
++    info.selected = "cpu".into();
++    info.canvas = "cpu".into();
++    app.open_paths(&options.files);
++    app
++}
++
++/// The app as egui-aros runs it: eframe's `raw_input_hook`, `logic` and `ui`, and the screenshot
++/// and test-step hooks.
++struct Host {
++    app: PhotocraftApp,
++    frame: eframe::Frame,
++    ctx: egui::Context,
++    pick: services::PickOverride,
++    screenshot: Option<(String, u64)>,
++    done: bool,
++    renderer_logged: bool,
++    lowered: bool,
++    steps: std::collections::VecDeque<Step>,
++    frame_no: u64,
++    step_shot: Option<String>,
++    /// Per frame: (whole frame, raster + present), for the summary in the log at shutdown.
++    frame_costs: Vec<(Duration, Duration)>,
++}
++
++/// One log line: frames, and the median, mean and longest frame and raster+present times.
++fn frame_summary(costs: &[(Duration, Duration)]) -> String {
++    if costs.is_empty() {
++        return "no frames".to_owned();
++    }
++    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
++    let stats = |mut v: Vec<f64>| {
++        v.sort_by(f64::total_cmp);
++        let mean = v.iter().sum::<f64>() / v.len() as f64;
++        format!("median {:.0} ms, mean {:.0} ms, max {:.0} ms", v[v.len() / 2], mean, v[v.len() - 1])
++    };
++    format!(
++        "{} frames; frame {}; raster+present {}",
++        costs.len(),
++        stats(costs.iter().map(|c| ms(c.0)).collect()),
++        stats(costs.iter().map(|c| ms(c.1)).collect())
++    )
++}
++
++impl egui_aros::App for Host {
++    // --screenshot needs the frame's pixels; with OpenGL they are read back only then.
++    fn wants_pixels(&self) -> bool {
++        self.screenshot.is_some() || self.step_shot.is_some()
++    }
++
++    fn raw_input_hook(&mut self, raw: &mut egui::RawInput) {
++        self.app.raw_input_hook(&self.ctx, raw);
++    }
++
++    fn logic(&mut self, ctx: &egui::Context) {
++        // --screenshot counts frames, and an untouched window draws none after it settles: keep
++        // drawing until the picture is taken.
++        if self.screenshot.is_some() && !self.done {
++            ctx.request_repaint();
++        }
++        self.app.logic(ctx, &mut self.frame);
++        while self.steps.front().is_some_and(|s| s.frame <= self.frame_no) {
++            let Some(step) = self.steps.pop_front() else { break };
++            if let Some(paths) = step.pick {
++                log::info!("test step {}: the next file dialog answers {paths:?}", step.frame);
++                *self.pick.borrow_mut() = Some(paths);
++            }
++            if let Some(path) = step.open {
++                log::info!("test step {}: open {path}: {} opened", step.frame, self.app.open_paths(std::slice::from_ref(&path)));
++            }
++            if let Some(id) = step.run {
++                let result = photocraft_ui_egui::menus::invoke(&mut self.app, ctx, &id, step.params);
++                log::info!("test step {}: {id}: {result:?}", step.frame);
++            }
++            if step.screenshot.is_some() {
++                self.step_shot = step.screenshot;
++            }
++            if step.quit {
++                log::info!("test step {}: quit", step.frame);
++                self.done = true;
++            }
++            ctx.request_repaint();
++        }
++        if !self.steps.is_empty() {
++            ctx.request_repaint();
++        }
++    }
++
++    fn ui(&mut self, ui: &mut egui::Ui) {
++        self.app.ui(ui, &mut self.frame);
++    }
++
++    fn quit_requested(&self) -> bool {
++        self.done
++    }
++
++    fn frame_done(&mut self, report: &egui_aros::FrameReport, renderer: &egui_aros::raster::Renderer) {
++        self.frame_no = report.frame;
++        let drawn = report.raster + report.present;
++        self.frame_costs.push((report.logic + report.ui + report.tessellate + report.textures + drawn, drawn));
++        // RUST_LOG=debug: one line per frame, to see what woke the loop and what the frame cost.
++        log::debug!(
++            "frame {} {}x{}: slept {:?} (timeout {:?}, by timeout {}), late {:?}, events {}, logic {:?} ui {:?} tessellate {:?} raster {:?} present {:?}, next repaint {:?}",
++            report.frame, report.width, report.height, report.waited, report.wait_timeout, report.woke_by_timeout, report.repaint_late,
++            report.events, report.logic, report.ui, report.tessellate, report.raster, report.present, report.next_repaint
++        );
++        // Background work in progress (jobs, the font scan): step aside for it. A task that keeps
++        // the CPU is not time-sliced against equal-priority tasks on every AROS flavour, so while
++        // background work runs the window drops below the workers' priority 0 and only draws when
++        // they wait. Equal priority again once everything is done.
++        let background = self.app.session.has_jobs() || photocraft_text::try_shared().is_none();
++        if background != self.lowered {
++            self.lowered = background;
++            egui_aros::set_task_priority(if background { -1 } else { 0 });
++        }
++        if let Some(path) = self.step_shot.take() {
++            match write_png(&path, renderer) {
++                Ok(()) => log::info!("test step: wrote {path}"),
++                Err(e) => log::error!("test step: screenshot {path}: {e}"),
++            }
++        }
++        if !self.renderer_logged {
++            self.renderer_logged = true;
++            log::info!("GUI_RENDERER using {}", egui_aros::renderer_name());
++        }
++        if let Some((path, frames)) = &self.screenshot
++            && report.frame >= *frames
++        {
++            match write_png(path, renderer) {
++                Ok(()) => log::info!("wrote {path}"),
++                Err(e) => log::error!("screenshot {path}: {e}"),
++            }
++            self.done = true;
++        }
++    }
++}
++
++fn run(mut options: Options, choice: launch::RendererChoice) -> u8 {
++    let (request, narrowed) = launch::effective(choice);
++    if let Some(why) = narrowed {
++        log::info!("GUI_RENDERER AUTO uses the CPU: {why}");
++    }
++    // As large as the screen allows, up to 1440x900; --window sets it exactly.
++    let (sw, sh) = egui_aros::screen_size().map_or((1456, 948), |(w, h)| (w as i32, h as i32));
++    let (w, h) = options.window.unwrap_or((1440.min(sw - 16).max(800), 900.min(sh - 48).max(500)));
++    let (w, h) = (w.max(1) as u32, h.max(1) as u32);
++    let ctx = egui::Context::default();
++    let pick: services::PickOverride = Default::default();
++    let app = new_app(&ctx, &options, pick.clone());
++    let mut host = Host {
++        app,
++        frame: eframe::Frame::_new_kittest(),
++        ctx: ctx.clone(),
++        pick,
++        screenshot: options.screenshot.clone().map(|p| (p, options.screenshot_frames)),
++        done: false,
++        renderer_logged: false,
++        lowered: false,
++        steps: options.test_steps.drain(..).collect(),
++        frame_no: 0,
++        step_shot: None,
++        frame_costs: Vec::new(),
++    };
++    let run_options = egui_aros::Options {
++        title: "PhotoCraft".to_owned(),
++        inner_size: (w, h),
++        min_inner_size: Some((640, 400)),
++        clear_color: [0x1e, 0x1e, 0x1e],
++        // Background jobs and recovery autosaves still get their turn between inputs.
++        idle_poll: Some(Duration::from_millis(500)),
++        renderer: request,
++        ..Default::default()
++    };
++    // A panic below the app (renderer, window) unwinds to here on ABIv11, so the shutdown below
++    // still runs.
++    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| egui_aros::run(run_options, ctx, &mut host)))
++        .unwrap_or_else(|_| Err(egui_aros::Error::Window("the window loop stopped after a panic".into())));
++    if host.lowered {
++        egui_aros::set_task_priority(0);
++    }
++    if let Some(info) = egui_aros::renderer_info() {
++        log::info!("GUI_RENDERER {}", info.summary());
++    }
++    log::info!("frames: {}", frame_summary(&host.frame_costs));
++    let code = match result {
++        Ok(()) => 0,
++        Err(e) => {
++            log::error!("{e}");
++            if !SHELL.load(std::sync::atomic::Ordering::Relaxed) {
++                startup::show_error("PhotoCraft", &e.to_string());
++            }
++            20
++        }
++    };
++    // As eframe does at exit.
++    host.app.on_exit();
++    drop(host);
++    log::info!("shutdown: application state dropped");
++    // AROS's pthread library waits for every thread when the program exits: name the tasks still
++    // there, so a worker that does not end can be found in the log.
++    let threads: Vec<String> = startup::task_names().into_iter().filter(|t| t.starts_with("pthread")).collect();
++    log::info!("shutdown: threads: {}", if threads.is_empty() { "none".to_owned() } else { threads.join(", ").replace('\t', ":") });
++    code
++}
++
++fn write_png(path: &str, r: &egui_aros::raster::Renderer) -> Result<(), String> {
++    let img = photocraft_codecs::Image::from_u8(r.width as u32, r.height as u32, photocraft_codecs::ChannelLayout::Rgba, r.frame.clone())
++        .map_err(|e| e.to_string())?;
++    let png = photocraft_codecs::encode(&img, photocraft_codecs::Format::Png, &photocraft_codecs::EncodeOptions::default()).map_err(|e| e.to_string())?;
++    std::fs::write(path, png).map_err(|e| e.to_string())
++}
+diff --git a/apps/photocraft-aros/src/services.rs b/apps/photocraft-aros/src/services.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b894d17bfb80cf53e392c79888e158f150bf0e52
+--- /dev/null
++++ b/apps/photocraft-aros/src/services.rs
+@@ -0,0 +1,277 @@
++//! The platform services the interface needs on AROS: file requesters, the filesystem, codecs,
++//! preferences, crash recovery and the clipboard. It follows the desktop app's `services.rs`
++//! (apps/photocraft/src/services.rs): the same save, recovery and clipboard steps, with rfd and
++//! arboard in their AROS versions from egui-aros (ASL requesters and the system clipboard), and
++//! without the Linux, macOS and Windows parts, the updater and the external SVG editor.
++
++use std::cell::RefCell;
++use std::path::{Path, PathBuf};
++use std::rc::Rc;
++use std::sync::Arc;
++
++use photocraft_codecs::{ChannelLayout, EncodeOptions, Image};
++use photocraft_doc::Document;
++use photocraft_format::RecoveryStore;
++use photocraft_ui_egui::{FileDialogAnswer, FileDialogReply, FileDialogRequest, Recoverable, Services};
++
++/// Everything File › Open reads (the desktop app's list).
++const OPEN_EXTS: &[&str] = &[
++    "pcraft", "pdn", "ora", "xcf", "xcfgz", "gz", "kra", "krz", "psd", "psb", "psdt", "png", "jpg", "jpeg", "tif", "tiff", "webp", "gif", "bmp", "dib", "tga",
++    "ico", "qoi", "exr", "hdr", "pbm", "pgm", "ppm", "pnm", "pam", "pfm", "pcx", "dds", "xpm", "fits", "fit", "fts", "dpx", "cin", "dcm", "dicom", "dc3",
++    "iff", "lbm", "ilbm", "heic", "heif", "hif", "dng", "cr2", "cr3", "nef", "nrw", "arw", "pef", "orf", "rw2", "raf", "abr", "grd", "asl", "svg", "svgz",
++    "aco", "act", "ase", "kys", "af", "afdesign", "afphoto", "afpub",
++];
++
++/// The data folder: `PHOTOCRAFT_CONFIG_DIR`, else `PhotoCraftData` in the program's drawer, as
++/// PhotoCraft 0.7.0 for AROS kept it. Everything the app keeps is under it.
++pub fn config_dir() -> Option<PathBuf> {
++    if let Some(d) = std::env::var_os("PHOTOCRAFT_CONFIG_DIR").filter(|d| !d.is_empty()) {
++        return Some(PathBuf::from(d));
++    }
++    egui_aros::startup::program_dir().ok().map(|d| d.join("PhotoCraftData"))
++}
++
++pub fn prefs_file() -> Option<PathBuf> {
++    config_dir().map(|d| d.join("preferences.json"))
++}
++
++pub fn presets_dir() -> Option<PathBuf> {
++    config_dir().map(|d| d.join("Presets"))
++}
++
++fn recovery_dir() -> Option<PathBuf> {
++    config_dir().map(|d| d.join("Recovery"))
++}
++
++/// Write `bytes` crash-safely (a temporary file beside the target, synced, then renamed).
++fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
++    photocraft_format::atomic_write(path, bytes).map_err(|e| e.to_string())
++}
++
++/// [`write_atomic`] for an encoded save, reporting the fraction written.
++fn write_encoded_atomic(path: &Path, encoded: &photocraft_io::Encoded, progress: &dyn Fn(f32)) -> Result<(), String> {
++    match encoded {
++        photocraft_io::Encoded::Bytes(bytes) => photocraft_format::atomic_write_progress(path, bytes, progress),
++        photocraft_io::Encoded::Psd(_) => {
++            let len = encoded.encoded_len().unwrap_or(0);
++            photocraft_format::atomic_write_stream_progress(path, len, progress, &mut |w| encoded.write_to(w))
++        }
++    }
++    .map_err(|e| e.to_string())
++}
++
++/// The share of a save's progress bar that encoding fills; writing the file fills the rest.
++const ENCODE_SHARE: f32 = 0.85;
++
++/// A save on a worker thread: encode, then write (a PSD/PSB is serialized as it is written).
++fn save_file(
++    doc: &Document,
++    path: &str,
++    settings: &photocraft_ui_egui::ExportSettings,
++    ctl: &photocraft_ui_egui::jobs_ui::SaveCtl,
++) -> Result<Vec<String>, String> {
++    ctl.progress(0.0, "Encoding");
++    let opts = settings.io_options();
++    let cancelled = || ctl.check().is_err();
++    let progress = |f: f32| ctl.progress(f * ENCODE_SHARE, "");
++    let interrupt = photocraft_raster::Interrupt::new(&cancelled, &progress);
++    let r = photocraft_io::encode_with(doc, path, &opts, &interrupt).map_err(|e| e.to_string())?;
++    ctl.commit()?;
++    ctl.progress(ENCODE_SHARE, "Writing");
++    write_encoded_atomic(Path::new(path), &r.encoded, &|f| ctl.progress(ENCODE_SHARE + (0.99 - ENCODE_SHARE) * f, ""))?;
++    ctl.progress(1.0, "");
++    Ok(r.warnings)
++}
++
++type SharedRecovery = Rc<RefCell<Option<RecoveryStore>>>;
++
++fn with_store<R>(store: &SharedRecovery, f: impl FnOnce(&mut RecoveryStore) -> R) -> Result<R, String> {
++    let mut slot = store.try_borrow_mut().map_err(|_| "crash recovery is busy".to_string())?;
++    Ok(f(slot.as_mut().ok_or("no config directory")?))
++}
++
++/// Crash recovery: background incremental .pcraft autosaves into `dir`.
++fn recovery_services(dir: Option<PathBuf>) -> Services {
++    let recover_dir = dir.clone();
++    let store: SharedRecovery = Rc::new(RefCell::new(dir.map(RecoveryStore::new)));
++    let (s1, s2, s4, s5) = (store.clone(), store.clone(), store.clone(), store.clone());
++    Services {
++        autosave: Some(Box::new(move |doc: &Arc<Document>, revision: u64, path: Option<&str>| {
++            with_store(&s1, |s| s.autosave_checked(doc, revision, path.map(str::to_string)))?
++        })),
++        autosave_results: Some(Box::new(move || with_store(&s4, |s| s.take_completed()).unwrap_or_default())),
++        flush_autosaves: Some(Box::new(move || with_store(&s5, RecoveryStore::flush).unwrap_or_default())),
++        discard_autosave: Some(Box::new(move |id: u64| {
++            let _ = with_store(&s2, |s| s.discard(id));
++        })),
++        recover: Some(Box::new(move || {
++            let Some(dir) = recover_dir.as_ref() else { return Vec::new() };
++            photocraft_format::list_recovery(dir)
++                .into_iter()
++                .map(|e| Recoverable {
++                    key: e.info.key.clone(),
++                    name: e.info.document_name.clone(),
++                    path: e.info.original_path.clone(),
++                    load: Box::new(move || photocraft_format::recover(&e).map_err(|e| e.to_string())),
++                })
++                .collect()
++        })),
++        adopt_autosave: Some(Box::new(move |id: u64, key: &str| {
++            let _ = with_store(&store, |s| s.adopt(id, key));
++        })),
++        ..Default::default()
++    }
++}
++
++/// Answers a test step queued for the next file dialog (`--test-steps`, `pick`), instead of
++/// showing a requester.
++pub type PickOverride = Rc<RefCell<Option<Vec<String>>>>;
++
++/// The directory part of an AmigaDOS or POSIX path (`Work:Images` for `Work:Images/a.png`).
++fn dir_part(path: &str) -> Option<String> {
++    let i = path.rfind(['/', ':'])?;
++    Some(if path.as_bytes()[i] == b':' { path[..=i].to_string() } else { path[..i].to_string() })
++}
++
++/// The file name part of an AmigaDOS or POSIX path.
++fn file_part(path: &str) -> &str {
++    path.rsplit(['/', ':']).next().unwrap_or(path)
++}
++
++fn answer(paths: Vec<PathBuf>, saving: bool, make: impl FnOnce(Vec<String>) -> FileDialogAnswer) -> FileDialogAnswer {
++    match paths.iter().map(|p| photocraft_ui_egui::file_open::path_text(p, saving)).collect() {
++        Ok(paths) => make(paths),
++        Err(e) => FileDialogAnswer::Unavailable(e),
++    }
++}
++
++fn answer_one(path: PathBuf, saving: bool, make: impl FnOnce(String) -> FileDialogAnswer) -> FileDialogAnswer {
++    match photocraft_ui_egui::file_open::path_text(&path, saving) {
++        Ok(path) => make(path),
++        Err(e) => FileDialogAnswer::Unavailable(e),
++    }
++}
++
++/// Shows an ASL requester for `request` (rfd on AROS) and answers at once: the requester is
++/// modal on this, the window's, task.
++fn show_file_dialog(request: FileDialogRequest, reply: FileDialogReply, pick: &PickOverride) {
++    if let Some(paths) = pick.borrow_mut().take() {
++        log::info!("file dialog {request:?}: answered by a test step with {paths:?}");
++        let answer = match request {
++            FileDialogRequest::Open { .. } => FileDialogAnswer::Paths(paths),
++            FileDialogRequest::Folder { .. } => FileDialogAnswer::FolderTo(paths.into_iter().next().unwrap_or_default()),
++            FileDialogRequest::Save { .. } => FileDialogAnswer::SaveTo(paths.into_iter().next().unwrap_or_default()),
++        };
++        reply.send(Some(answer));
++        return;
++    }
++    let dialog = rfd::FileDialog::new();
++    let answer = match request {
++        FileDialogRequest::Open { multiple, initial_dir, extensions } => {
++            let mut dialog = dialog.set_title("Open");
++            if let Some(dir) = initial_dir {
++                dialog = dialog.set_directory(dir);
++            }
++            dialog = match extensions {
++                Some(exts) => dialog.add_filter("Supported Files", exts.as_slice()),
++                None => dialog.add_filter("All Formats", OPEN_EXTS),
++            };
++            if multiple {
++                dialog.pick_files().map(|files| answer(files, false, FileDialogAnswer::Paths))
++            } else {
++                dialog.pick_file().map(|file| answer(vec![file], false, FileDialogAnswer::Paths))
++            }
++        }
++        FileDialogRequest::Folder { initial_dir } => {
++            let mut dialog = dialog.set_title("Choose a Folder");
++            if let Some(dir) = initial_dir {
++                dialog = dialog.set_directory(dir);
++            }
++            dialog.pick_folder().map(|folder| answer_one(folder, true, FileDialogAnswer::FolderTo))
++        }
++        FileDialogRequest::Save { suggested } => {
++            let mut dialog = dialog.set_title("Save As").set_file_name(file_part(&suggested));
++            if let Some(dir) = dir_part(&suggested) {
++                dialog = dialog.set_directory(dir);
++            }
++            dialog.save_file().map(|file| answer_one(file, true, FileDialogAnswer::SaveTo))
++        }
++    };
++    reply.send(answer);
++}
++
++/// The pixels to paste when the clipboard holds no picture but SVG markup as text.
++fn image_from_svg_text(text: &str) -> Option<(u32, u32, Vec<u8>)> {
++    if u64::try_from(text.len()).ok()? > photocraft_io::svg::MAX_INFLATED_BYTES || !text.trim_start_matches('\u{feff}').trim_start().starts_with('<') {
++        return None;
++    }
++    photocraft_io::svg::rasterize_rgba8(text.as_bytes()).ok()
++}
++
++fn clipboard_read<T>(read: Result<T, arboard::Error>) -> Result<Option<T>, String> {
++    match read {
++        Ok(value) => Ok(Some(value)),
++        Err(arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure) => Ok(None),
++        Err(error) => Err(error.to_string()),
++    }
++}
++
++fn clipboard() -> Result<arboard::Clipboard, String> {
++    arboard::Clipboard::new().map_err(|e| e.to_string())
++}
++
++/// The services for this host.
++pub fn aros(pick: PickOverride) -> Services {
++    Services {
++        import: Some(Box::new(|name: &str, bytes: &[u8], opts: &photocraft_io::ImportOptions| {
++            photocraft_io::import_with_options(name, bytes, opts).map(|r| (r.document, r.warnings)).map_err(|e| e.to_string())
++        })),
++        export: Some(Box::new(|doc: &Document, path: &str, settings: &photocraft_ui_egui::ExportSettings| {
++            photocraft_io::export(doc, path, &settings.io_options()).map(|r| (r.bytes, r.warnings)).map_err(|e| e.to_string())
++        })),
++        save_file: Some(Arc::new(save_file)),
++        file_dialog: Some(Box::new(move |request, _parent, reply| show_file_dialog(request, reply, &pick))),
++        write: Some(Box::new(|path: &str, bytes: &[u8]| write_atomic(Path::new(path), bytes))),
++        file_stamp: Some(Box::new(|path: &str| {
++            let meta = std::fs::metadata(path).ok()?;
++            Some(photocraft_ui_egui::FileStamp { len: meta.len(), modified: meta.modified().ok() })
++        })),
++        encode_png: Some(Box::new(|w, h, rgba| {
++            let img = Image::from_u8(w, h, ChannelLayout::Rgba, rgba.to_vec()).map_err(|e| e.to_string())?;
++            photocraft_codecs::encode(&img, photocraft_codecs::Format::Png, &EncodeOptions::default()).map_err(|e| e.to_string())
++        })),
++        open_url: Some(Box::new(|url: &str| if egui_aros::open_url(url) { Ok(()) } else { Err("OpenURL is not available".to_string()) })),
++        beep: Some(egui_aros::beep),
++        clipboard_set_image: Some(Box::new(|w: u32, h: u32, px: &[u8]| {
++            clipboard()?
++                .set_image(arboard::ImageData { width: w as usize, height: h as usize, bytes: std::borrow::Cow::Borrowed(px) })
++                .map_err(|e| e.to_string())
++        })),
++        clipboard_get_image: Some(Box::new(|| {
++            let mut cb = clipboard()?;
++            if let Some(img) = clipboard_read(cb.get_image())? {
++                return Ok(Some((img.width as u32, img.height as u32, img.bytes.into_owned())));
++            }
++            Ok(clipboard_read(cb.get_text())?.and_then(|text| image_from_svg_text(&text)))
++        })),
++        clipboard_get_svg: Some(Box::new(|| {
++            let Some(text) = clipboard_read(clipboard()?.get_text())? else { return Ok(None) };
++            if !photocraft_io::svg::is_svg(text.as_bytes()) {
++                return Ok(None);
++            }
++            if text.len() > 16 << 20 {
++                return Err("SVG clipboard data exceeds the 16 MiB limit".into());
++            }
++            Ok(Some(text.into_bytes()))
++        })),
++        load_prefs: Some(Box::new(|| std::fs::read_to_string(prefs_file()?).ok())),
++        save_prefs: Some(Box::new(|text: &str| write_atomic(&prefs_file().ok_or("no config directory")?, text.as_bytes()))),
++        append_text: Some(Box::new(|path: &str, text: &str| {
++            use std::io::Write;
++            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
++            f.write_all(text.as_bytes()).map_err(|e| e.to_string())
++        })),
++        caps_lock: Some(Box::new(egui_aros::caps_lock)),
++        ..recovery_services(recovery_dir())
++    }
++}
+diff --git a/crates/ui-egui/Cargo.toml b/crates/ui-egui/Cargo.toml
+index 10b1838ead9dfe6d993a9f21ee24b645391b886b..bf8d2b9fbd1fc3d0245868125d8e2851dce94d7e 100644
+--- a/crates/ui-egui/Cargo.toml
++++ b/crates/ui-egui/Cargo.toml
+@@ -36,7 +36,6 @@ photocraft-codecs = { workspace = true }
+ photocraft-psd = { workspace = true }
+ egui = { workspace = true }
+ egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
+-eframe = { workspace = true, features = ["wgpu", "accesskit", "clipboard"] }
+ serde = { workspace = true }
+ serde_json = { workspace = true }
+ log = { workspace = true }
+@@ -50,10 +49,22 @@ base64 = "0.23"
+ flate2 = { workspace = true }
+ web-time = { workspace = true }
+ 
++# AROS: no AccessKit (no backend there). wgpu stays for the types the GPU canvas names; egui-aros
++# draws the window, so wgpu has no adapter to offer and the canvas stays on the CPU.
++[target.'cfg(not(target_os = "aros"))'.dependencies]
++eframe = { workspace = true, features = ["wgpu", "accesskit", "clipboard"] }
++
++[target.'cfg(target_os = "aros")'.dependencies]
++eframe = { workspace = true, features = ["wgpu", "clipboard"] }
++
++# AROS: no self-update. Releases come through the AROS package catalogue, and the updater's
++# HTTPS stack has no AROS build.
++[target.'cfg(not(any(target_arch = "wasm32", target_os = "aros")))'.dependencies]
++craft-update = { workspace = true }
++
+ [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ # Floating panels open in their own OS windows on the desktop; the web keeps them in the page.
+ craft-ui = { workspace = true, features = ["native-windows"] }
+-craft-update = { workspace = true }
+ rayon = { workspace = true }
+ # Safe native UI-language APIs (Windows/macOS); no subprocess or web dependency.
+ sys-locale = "=0.3.2"

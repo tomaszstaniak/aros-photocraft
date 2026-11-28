@@ -1,0 +1,1058 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tomaszstaniak <68373859+tomaszstaniak@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 09:55:14 +0100
+Subject: [PATCH] AROS: take the paths that need no rustix or POSIX extensions
+
+rustix has no AROS backend, and AROS's file handles have no positional
+reads, duplicates, inode numbers or extended attributes. On AROS the
+crates use the code they already have for systems that are neither Unix
+nor Windows: format, raster, plugins, io, engine and psd treat a `unix`
+condition as false there (x86_64 AROS's std is Unix-family, the AArch64
+one is not, so both targets now take the same paths).
+
+psd's FileSource reads at an offset with one seek and read at a time under
+a lock; io opens the path once more instead of duplicating the handle and
+checks that it names the same file. The scratch disk's "(system temp)" is
+T: (std says /tmp there). raster's idle-release thread never ends, which
+keeps an AROS program from exiting; on AROS the pool is released only when
+asked, as when the thread cannot be started.
+---
+ crates/engine/src/allocation.rs          |  4 +--
+ crates/engine/src/cmd/automate_cmds.rs   |  4 +--
+ crates/engine/src/cmd/file_cmds/paths.rs |  2 +-
+ crates/engine/src/scratch.rs             |  9 ++++++-
+ crates/format/Cargo.toml                 |  2 +-
+ crates/format/src/atomic.rs              | 10 +++----
+ crates/format/src/atomic/meta.rs         | 26 +++++++++----------
+ crates/format/src/atomic/meta/tests.rs   |  4 +--
+ crates/format/src/atomic/tests.rs        | 23 +++++++++--------
+ crates/format/src/autosave.rs            | 12 ++++-----
+ crates/format/src/noreplace.rs           |  6 ++---
+ crates/format/src/read.rs                |  4 +--
+ crates/format/src/store.rs               | 20 +++++++-------
+ crates/io/src/lib.rs                     | 33 +++++++++++++++---------
+ crates/plugins/Cargo.toml                |  2 +-
+ crates/plugins/src/registry.rs           |  4 +--
+ crates/psd/src/lib.rs                    |  2 +-
+ crates/psd/src/source.rs                 | 28 +++++++++++++++-----
+ crates/raster/Cargo.toml                 |  2 +-
+ crates/raster/src/scratch.rs             |  6 ++++-
+ crates/raster/src/scratch_file.rs        | 24 ++++++++---------
+ crates/raster/src/spill.rs               | 14 +++++-----
+ crates/raster/src/stage_file.rs          |  2 +-
+ 23 files changed, 139 insertions(+), 104 deletions(-)
+
+diff --git a/crates/engine/src/allocation.rs b/crates/engine/src/allocation.rs
+index db9344d9a7ab9a8ac3d46386e69b9013364f0290..4a54cc6bde8e76cb074fe6ca99fb009446fd3be2 100644
+--- a/crates/engine/src/allocation.rs
++++ b/crates/engine/src/allocation.rs
+@@ -193,11 +193,11 @@ mod tests {
+         std::fs::remove_file(&path).unwrap();
+         // A directory (and on unix a device that never ends) is not a regular file.
+         assert!(read_file_within(std::env::temp_dir().to_str().unwrap(), 10).is_err());
+-        #[cfg(unix)]
++        #[cfg(all(unix, not(target_os = "aros")))]
+         assert!(read_file_within("/dev/zero", 1 << 30).is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidInput));
+     }
+ 
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     #[test]
+     fn read_file_within_reads_a_path_that_is_not_utf8() {
+         use std::os::unix::ffi::OsStrExt;
+diff --git a/crates/engine/src/cmd/automate_cmds.rs b/crates/engine/src/cmd/automate_cmds.rs
+index 785ed90f37bb7ddced07ce2ef3dd7817775b1c3e..4d939ede2efbfec421704e9776dfd05a0c351236 100644
+--- a/crates/engine/src/cmd/automate_cmds.rs
++++ b/crates/engine/src/cmd/automate_cmds.rs
+@@ -386,7 +386,7 @@ fn create_droplet(s: &mut Session, p: &Value) -> Result<Value> {
+     }
+     let text = serde_json::to_string_pretty(&droplet).unwrap_or_default();
+     write_file(&path, text.as_bytes())?;
+-    let shim = p.get("shim").and_then(Value::as_bool).unwrap_or(cfg!(unix));
++    let shim = p.get("shim").and_then(Value::as_bool).unwrap_or(cfg!(all(unix, not(target_os = "aros"))));
+     let shim_path = if shim { Some(write_shim(&path)?) } else { None };
+     Ok(json!({"path": path, "shim": shim_path, "steps": steps.len()}))
+ }
+@@ -416,7 +416,7 @@ exec "$cli" droplet {quoted_abs} "$@"
+ "#
+     );
+     crate::file_cmds::write_file(&shim, body.as_bytes())?;
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     {
+         use std::os::unix::fs::PermissionsExt;
+         // The shim only has to run as the user who created it; 0o755 would also let every other
+diff --git a/crates/engine/src/cmd/file_cmds/paths.rs b/crates/engine/src/cmd/file_cmds/paths.rs
+index 2cee4bb29924d23c3d36f83552d18cd6034b93b0..0aa35d1186ce04f8cb5e77c583d6e664bfda88bb 100644
+--- a/crates/engine/src/cmd/file_cmds/paths.rs
++++ b/crates/engine/src/cmd/file_cmds/paths.rs
+@@ -185,7 +185,7 @@ pub fn same_file(a: impl AsRef<std::path::Path>, b: impl AsRef<std::path::Path>)
+     if a == b {
+         return true;
+     }
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     {
+         use std::os::unix::fs::MetadataExt;
+         if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+diff --git a/crates/engine/src/scratch.rs b/crates/engine/src/scratch.rs
+index 6e21d9c1d7296303bc47583ed548124b96e44536..b54dd053634e41ebed054e10028ca343a8a0bd7d 100644
+--- a/crates/engine/src/scratch.rs
++++ b/crates/engine/src/scratch.rs
+@@ -115,6 +115,13 @@ mod native {
+     }
+ }
+ 
++/// The system's folder for temporary files. On AROS that is `T:`: std's answer there is the
++/// Unix `/tmp`, which does not exist.
++#[cfg(not(target_arch = "wasm32"))]
++fn system_temp() -> std::path::PathBuf {
++    if cfg!(target_os = "aros") { std::path::PathBuf::from("T:") } else { std::env::temp_dir() }
++}
++
+ pub(crate) fn configure(prefs: &Preferences) {
+     let budget = photocraft_raster::memory::configure(photocraft_raster::memory::Policy {
+         percent: prefs.performance.memory_usage_percent,
+@@ -128,7 +135,7 @@ pub(crate) fn configure(prefs: &Preferences) {
+             .disks
+             .iter()
+             .find(|d| d.enabled && !d.path.trim().is_empty())
+-            .map(|d| if d.path.trim() == "(system temp)" { std::env::temp_dir() } else { std::path::PathBuf::from(d.path.trim()) });
++            .map(|d| if d.path.trim() == "(system temp)" { system_temp() } else { std::path::PathBuf::from(d.path.trim()) });
+         // An unusable or full directory pauses eviction without dropping resident pixels and
+         // is retried with backoff; History's byte limit applies meanwhile (sync_scratch_state).
+         // The reason is exposed in ui.inspect and the application's status bar.
+diff --git a/crates/format/Cargo.toml b/crates/format/Cargo.toml
+index a04875e44388b8285ddc412bcf0beaa79e35928f..7ad9179eb46039ce87fa7484d12b539d0ac5de16 100644
+--- a/crates/format/Cargo.toml
++++ b/crates/format/Cargo.toml
+@@ -27,7 +27,7 @@ ruzstd = "0.9.1"
+ 
+ # Unix directory cleanup uses no-follow descriptor-relative operations; the same
+ # dependency provides the plain-fsync fallback on Apple file systems.
+-[target.'cfg(unix)'.dependencies]
++[target.'cfg(all(unix, not(target_os = "aros")))'.dependencies]
+ rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+ 
+ # rustix does not expose Apple's directory-search open mode. Only the named
+diff --git a/crates/format/src/atomic.rs b/crates/format/src/atomic.rs
+index 801dcf8472339da104279d48232a8dcb755a7af9..6f3c99acb26b22a4aeb35f25dd2173d48f45d658 100644
+--- a/crates/format/src/atomic.rs
++++ b/crates/format/src/atomic.rs
+@@ -133,7 +133,7 @@ impl AtomicFs for RealFs {
+     /// Flush directory publication using a directory handle on Unix and Windows.
+     /// Windows requests only `FILE_ADD_FILE`; opening or flushing the handle can fail the save.
+     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+-        #[cfg(unix)]
++        #[cfg(all(unix, not(target_os = "aros")))]
+         {
+             open_dir_for_sync(dir)?.map_or(Ok(()), |d| sync_file(&d))
+         }
+@@ -150,7 +150,7 @@ impl AtomicFs for RealFs {
+             let directory = std::fs::OpenOptions::new().access_mode(FILE_ADD_FILE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir)?;
+             directory.sync_all()
+         }
+-        #[cfg(not(any(unix, windows)))]
++        #[cfg(not(any(all(unix, not(target_os = "aros")), windows)))]
+         {
+             let _ = dir;
+             Ok(())
+@@ -377,7 +377,7 @@ fn replace_with(fs: &dyn AtomicFs, retry: RenameRetry, path: &Path, follow: bool
+ /// `dir` opened to flush it, or `None` when it can't be opened for that because it has no read
+ /// permission (a write-and-search-only folder): no flush can be attempted there, so none failed.
+ /// Any other error is returned.
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ fn open_dir_for_sync(dir: &Path) -> io::Result<Option<std::fs::File>> {
+     match std::fs::File::open(dir) {
+         Ok(d) => Ok(Some(d)),
+@@ -418,7 +418,7 @@ fn dir_sync_unsupported(e: &io::Error) -> bool {
+         &[EINVAL, 45, 102, 25]
+     } else if cfg!(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")) {
+         &[EINVAL, 45]
+-    } else if cfg!(unix) {
++    } else if cfg!(all(unix, not(target_os = "aros"))) {
+         &[EINVAL]
+     } else {
+         &[]
+@@ -624,7 +624,7 @@ fn rename_error(e: io::Error, path: &Path) -> io::Error {
+ 
+ fn is_cross_device(e: &io::Error) -> bool {
+     // EXDEV is 18 on Linux, macOS and the BSDs; ERROR_NOT_SAME_DEVICE is 17 on Windows.
+-    e.kind() == io::ErrorKind::CrossesDevices || (cfg!(unix) && e.raw_os_error() == Some(18)) || (cfg!(windows) && e.raw_os_error() == Some(17))
++    e.kind() == io::ErrorKind::CrossesDevices || (cfg!(all(unix, not(target_os = "aros"))) && e.raw_os_error() == Some(18)) || (cfg!(windows) && e.raw_os_error() == Some(17))
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/format/src/atomic/meta.rs b/crates/format/src/atomic/meta.rs
+index 65870d55aa1b5f180074003e83104c8fbcd256af..033f8c68a991bc1fc79729acfc57d351f2be6fb0 100644
+--- a/crates/format/src/atomic/meta.rs
++++ b/crates/format/src/atomic/meta.rs
+@@ -27,7 +27,7 @@
+ use std::io;
+ use std::path::Path;
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ use std::os::fd::BorrowedFd;
+ 
+ /// Largest attribute-name list [`copy_xattrs`] will read. Names are short; a file with a
+@@ -53,9 +53,9 @@ const XATTR_CHUNK: usize = 4 << 10;
+ pub fn copy_metadata(from: &Path, to: &Path) -> io::Result<()> {
+     // The group first: on Linux `chown` drops `security.capability`, so it must not follow the
+     // extended-attribute copy.
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     let metadata = std::fs::metadata(from);
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     let group = match &metadata {
+         Ok(m) => restore_group(m, to),
+         Err(_) => Ok(true),
+@@ -64,9 +64,9 @@ pub fn copy_metadata(from: &Path, to: &Path) -> io::Result<()> {
+     // The permission bits go on last. Writing an attribute needs the destination open for
+     // writing, and replacing a read-only (0444) file would copy that mode onto the temporary
+     // file and then be unable to touch it again.
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     let attributes = copy_xattrs_at(from, to);
+-    #[cfg(not(unix))]
++    #[cfg(not(all(unix, not(target_os = "aros"))))]
+     let attributes = Ok(());
+ 
+     // The creation time before the ACL: it needs the destination open for writing, which a
+@@ -83,13 +83,13 @@ pub fn copy_metadata(from: &Path, to: &Path) -> io::Result<()> {
+ 
+     // A save over a 0600 file must not widen it to whatever the process default is.
+     // A failed group lookup counts as "group not kept": the mode is still copied, minus the group bits.
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     let permissions = metadata.and_then(|m| set_permissions_keeping_group(&m, to, group.as_ref().copied().unwrap_or(false)));
+-    #[cfg(not(unix))]
++    #[cfg(not(all(unix, not(target_os = "aros"))))]
+     let permissions = std::fs::metadata(from).and_then(|m| std::fs::set_permissions(to, m.permissions()));
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     let group = group.map(drop);
+-    #[cfg(not(unix))]
++    #[cfg(not(all(unix, not(target_os = "aros"))))]
+     let group = Ok(());
+ 
+     attributes.and(acl).and(created).and(group).and(permissions)
+@@ -100,7 +100,7 @@ pub fn copy_metadata(from: &Path, to: &Path) -> io::Result<()> {
+ /// would hand the file to people the original never named. `false` when the group cannot be
+ /// restored (the owner is not a member): [`set_permissions_keeping_group`] then leaves the group
+ /// bits off.
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ fn restore_group(from: &std::fs::Metadata, to: &Path) -> io::Result<bool> {
+     use std::os::unix::fs::MetadataExt;
+     Ok(std::fs::metadata(to)?.gid() == from.gid() || std::os::unix::fs::chown(to, None, Some(from.gid())).is_ok())
+@@ -108,7 +108,7 @@ fn restore_group(from: &std::fs::Metadata, to: &Path) -> io::Result<bool> {
+ 
+ /// Give `to` the permission bits of the replaced file (`from`), without the group bits when
+ /// [`restore_group`] could not give it the original's group.
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ fn set_permissions_keeping_group(from: &std::fs::Metadata, to: &Path, group_kept: bool) -> io::Result<()> {
+     use std::os::unix::fs::PermissionsExt;
+     let mut permissions = from.permissions();
+@@ -149,7 +149,7 @@ pub fn copy_created_file(from: &std::fs::File, to: &std::fs::File) -> io::Result
+ 
+ /// [`copy_metadata`]'s extended-attribute step, by path: open both files and hand the
+ /// descriptors to [`copy_xattrs`].
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ fn copy_xattrs_at(from: &Path, to: &Path) -> io::Result<()> {
+     use std::os::fd::AsFd;
+     let old = std::fs::File::open(from)?;
+@@ -185,7 +185,7 @@ pub fn copy_xattrs(from: BorrowedFd<'_>, to: BorrowedFd<'_>) -> io::Result<()> {
+ 
+ /// [`copy_xattrs`] where rustix offers no extended-attribute calls (FreeBSD and the other BSDs):
+ /// nothing is copied, as on Windows.
+-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))))]
++#[cfg(all(all(unix, not(target_os = "aros")), not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))))]
+ pub fn copy_xattrs(_from: BorrowedFd<'_>, _to: BorrowedFd<'_>) -> io::Result<()> {
+     Ok(())
+ }
+diff --git a/crates/format/src/atomic/meta/tests.rs b/crates/format/src/atomic/meta/tests.rs
+index 5c460fa5d5e6b041435b9e3cdc5152833f9a1aa0..8fc06995982b80aceb0d1ddced46c26a78b9213d 100644
+--- a/crates/format/src/atomic/meta/tests.rs
++++ b/crates/format/src/atomic/meta/tests.rs
+@@ -154,7 +154,7 @@ mod xattrs {
+ // --------------------------------------------------------------------------- mode (Unix)
+ 
+ /// The mode was already kept before any of this; it still is.
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ #[test]
+ fn replacing_a_file_keeps_its_mode() {
+     use std::os::unix::fs::PermissionsExt;
+@@ -313,7 +313,7 @@ mod windows {
+ 
+ /// A replacement owned by another group does not give that group the file: the original's group
+ /// is restored, or its group bits are dropped when it cannot be.
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ #[test]
+ fn a_replacement_in_another_group_does_not_widen_group_access() {
+     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+diff --git a/crates/format/src/atomic/tests.rs b/crates/format/src/atomic/tests.rs
+index 3b6b0bd2a8dbd5f87be12a63f8f025f940d1d84f..1cebacd0504116d36fbd86d03e2531b2d699b08c 100644
+--- a/crates/format/src/atomic/tests.rs
++++ b/crates/format/src/atomic/tests.rs
+@@ -13,7 +13,7 @@ impl TempDir {
+ }
+ impl Drop for TempDir {
+     fn drop(&mut self) {
+-        #[cfg(unix)]
++        #[cfg(all(unix, not(target_os = "aros")))]
+         {
+             use std::os::unix::fs::PermissionsExt;
+             let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+@@ -438,7 +438,7 @@ fn read_only_file_on_disk_is_never_replaced() {
+     atomic_write(&d.0.join("fresh.psd"), b"x").unwrap();
+ }
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ #[test]
+ fn read_only_folder_errors_clearly_and_never_writes_in_place() {
+     use std::os::unix::fs::PermissionsExt;
+@@ -458,7 +458,7 @@ fn read_only_folder_errors_clearly_and_never_writes_in_place() {
+     assert_no_temp(&d.0);
+ }
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ #[test]
+ fn keeps_the_original_file_mode() {
+     use std::os::unix::fs::PermissionsExt;
+@@ -470,7 +470,7 @@ fn keeps_the_original_file_mode() {
+     assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+ }
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ #[test]
+ fn new_file_follows_the_process_umask() {
+     use std::os::unix::fs::PermissionsExt;
+@@ -483,7 +483,7 @@ fn new_file_follows_the_process_umask() {
+     assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, expected);
+ }
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ #[test]
+ fn writes_through_a_symlink() {
+     let d = TempDir::new("link");
+@@ -496,7 +496,7 @@ fn writes_through_a_symlink() {
+     assert_eq!(std::fs::read(&real).unwrap(), b"new");
+ }
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ #[test]
+ fn no_follow_replaces_a_symlink_and_leaves_its_target() {
+     let d = TempDir::new("nofollow");
+@@ -511,7 +511,7 @@ fn no_follow_replaces_a_symlink_and_leaves_its_target() {
+ }
+ 
+ /// Replacing a link that points at a FIFO with no writer must not open the FIFO to copy its attributes.
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ #[test]
+ fn no_follow_never_opens_the_target_of_a_replaced_link() {
+     let d = TempDir::new("nofollow-fifo");
+@@ -535,7 +535,7 @@ fn no_follow_never_opens_the_target_of_a_replaced_link() {
+ 
+ /// #6605: saving onto a dangling symlink writes through to its target instead of replacing the
+ /// link with a regular file, even when a folder on the way to the target doesn't exist yet.
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ #[test]
+ fn writes_through_a_dangling_symlink() {
+     let d = TempDir::new("dangling");
+@@ -549,7 +549,7 @@ fn writes_through_a_dangling_symlink() {
+ }
+ 
+ /// A dangling link with a relative target resolves against the link's own folder.
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ #[test]
+ fn writes_through_a_dangling_relative_symlink() {
+     let d = TempDir::new("dangling-rel");
+@@ -564,7 +564,7 @@ fn writes_through_a_dangling_relative_symlink() {
+ }
+ 
+ /// A symlink loop is an error; it never replaces either link.
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ #[test]
+ fn symlink_loop_errors_without_replacing_the_links() {
+     let d = TempDir::new("loop");
+@@ -653,7 +653,7 @@ fn a_directory_flush_the_file_system_cannot_do_still_saves() {
+     atomic_write_with(&fs, NO_RETRY, &p, b"new").unwrap();
+     assert_eq!(std::fs::read(&p).unwrap(), b"new");
+     // EINVAL (22) means "can't flush a directory" only on Unix; EIO (5) is a real failure.
+-    assert_eq!(dir_synced(Err(io::Error::from_raw_os_error(22))).is_ok(), cfg!(unix));
++    assert_eq!(dir_synced(Err(io::Error::from_raw_os_error(22))).is_ok(), cfg!(all(unix, not(target_os = "aros"))));
+     assert!(dir_synced(Err(io::Error::from_raw_os_error(5))).is_err());
+     let fs = Faulty { fail_sync_dir: Some(Ok(5)), ..Default::default() };
+     assert!(atomic_write_with(&fs, NO_RETRY, &p, b"newer").is_err());
+@@ -837,3 +837,4 @@ fn temp_owner_takes_only_a_file_part_temp_name_writes() {
+         assert_eq!(temp_owner(&older(&dotted(64))), None, "a dot file one character over: {c}");
+     }
+ }
++
+diff --git a/crates/format/src/autosave.rs b/crates/format/src/autosave.rs
+index 2b2a7b0a2d06a1b29c5d22d9adb6a7bc6e661171..9a8985eabb79f0ad99bc135a6f213f4ab7d7c046 100644
+--- a/crates/format/src/autosave.rs
++++ b/crates/format/src/autosave.rs
+@@ -204,12 +204,12 @@ fn write_sidecar(path: &Path, bytes: &[u8]) -> Result<()> {
+     struct SidecarFs;
+     impl crate::atomic::AtomicFs for SidecarFs {
+         // As before: Windows refuses a read-only sidecar up front, Unix replaces it.
+-        #[cfg(not(unix))]
++        #[cfg(not(all(unix, not(target_os = "aros"))))]
+         fn is_readonly(&self, path: &Path) -> bool {
+             crate::atomic::RealFs.is_readonly(path)
+         }
+         fn write_new(&self, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+-            #[cfg(unix)]
++            #[cfg(all(unix, not(target_os = "aros")))]
+             {
+                 use std::io::Write;
+                 use std::os::unix::fs::OpenOptionsExt;
+@@ -217,7 +217,7 @@ fn write_sidecar(path: &Path, bytes: &[u8]) -> Result<()> {
+                 f.write_all(bytes)?;
+                 crate::atomic::sync_file(&f)
+             }
+-            #[cfg(not(unix))]
++            #[cfg(not(all(unix, not(target_os = "aros"))))]
+             {
+                 crate::atomic::RealFs.write_new(tmp, bytes)
+             }
+@@ -242,7 +242,7 @@ fn write_sidecar(path: &Path, bytes: &[u8]) -> Result<()> {
+ 
+ fn read_sidecar_bounded(path: &Path, max: usize) -> Option<Vec<u8>> {
+     use std::io::Read;
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     let mut file = {
+         use rustix::fs::{Mode, OFlags, open};
+         let fd = open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).ok()?;
+@@ -253,7 +253,7 @@ fn read_sidecar_bounded(path: &Path, max: usize) -> Option<Vec<u8>> {
+         let _ = rustix::fs::fcntl_setfl(&file, OFlags::empty());
+         file
+     };
+-    #[cfg(not(unix))]
++    #[cfg(not(all(unix, not(target_os = "aros"))))]
+     let mut file = {
+         if !std::fs::symlink_metadata(path).ok()?.file_type().is_file() {
+             return None;
+@@ -650,7 +650,7 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ 
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     #[test]
+     fn symlinks_in_the_recovery_folder_are_replaced_or_skipped_never_followed() {
+         let dir = std::env::temp_dir().join(format!(
+diff --git a/crates/format/src/noreplace.rs b/crates/format/src/noreplace.rs
+index 75a54350c5c08a929c7ab86b53aa55f7b9a5fe1f..64ae0d5d703169817021f0188557dc47f2841ac0 100644
+--- a/crates/format/src/noreplace.rs
++++ b/crates/format/src/noreplace.rs
+@@ -110,7 +110,7 @@ fn unsupported_rename(error: &io::Error) -> bool {
+     if error.kind() == io::ErrorKind::Unsupported {
+         return true;
+     }
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     if matches!(error.raw_os_error(), Some(code) if code == rustix::io::Errno::INVAL.raw_os_error() || code == rustix::io::Errno::NOSYS.raw_os_error()) {
+         return true;
+     }
+@@ -163,13 +163,13 @@ fn platform(from: &Path, to: &Path) -> io::Result<()> {
+     winsafe::MoveFile(from, to).map_err(|error| io::Error::from_raw_os_error(error.raw() as i32))
+ }
+ 
+-#[cfg(all(unix, any(target_os = "linux", target_os = "android", target_os = "redox", target_vendor = "apple")))]
++#[cfg(all(all(unix, not(target_os = "aros")), any(target_os = "linux", target_os = "android", target_os = "redox", target_vendor = "apple")))]
+ fn platform(from: &Path, to: &Path) -> io::Result<()> {
+     // rustix maps NOREPLACE to Linux renameat2 or Apple's RENAME_EXCL, without unsafe FFI here.
+     rustix::fs::renameat_with(rustix::fs::CWD, from, rustix::fs::CWD, to, rustix::fs::RenameFlags::NOREPLACE).map_err(io::Error::from)
+ }
+ 
+-#[cfg(not(any(windows, all(unix, any(target_os = "linux", target_os = "android", target_os = "redox", target_vendor = "apple")))))]
++#[cfg(not(any(windows, all(all(unix, not(target_os = "aros")), any(target_os = "linux", target_os = "android", target_os = "redox", target_vendor = "apple")))))]
+ fn platform(_from: &Path, _to: &Path) -> io::Result<()> {
+     Err(io::Error::new(io::ErrorKind::Unsupported, "this platform has no supported no-replace retirement primitive"))
+ }
+diff --git a/crates/format/src/read.rs b/crates/format/src/read.rs
+index e089af6ea3c9147302f647c24527b9fc7bf1e19e..849b6a3d4d1773e624d3e4c5204870e546ac6b3f 100644
+--- a/crates/format/src/read.rs
++++ b/crates/format/src/read.rs
+@@ -44,7 +44,7 @@ pub fn read_file_limited(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+ 
+ /// [`read_file_with`] with a chosen total limit (tests use small ones).
+ fn read_path(path: &Path, chunk: usize, max: u64) -> io::Result<Vec<u8>> {
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     let (mut f, metadata) = {
+         use rustix::fs::{Mode, OFlags, open};
+         let fd = open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map_err(io::Error::from)?;
+@@ -56,7 +56,7 @@ fn read_path(path: &Path, chunk: usize, max: u64) -> io::Result<Vec<u8>> {
+         rustix::fs::fcntl_setfl(&f, OFlags::empty()).map_err(io::Error::from)?;
+         (f, metadata)
+     };
+-    #[cfg(not(unix))]
++    #[cfg(not(all(unix, not(target_os = "aros"))))]
+     let (mut f, metadata) = {
+         let f = std::fs::File::open(path)?;
+         let metadata = f.metadata()?;
+diff --git a/crates/format/src/store.rs b/crates/format/src/store.rs
+index bc61ef438a6b18364c00a497a173062f5683d587..deb2ec0678fe14b3b52ef4ae5b06a102a19cb186 100644
+--- a/crates/format/src/store.rs
++++ b/crates/format/src/store.rs
+@@ -661,7 +661,7 @@ struct FileSignature {
+     modified: SystemTime,
+     /// Inode, device and status-change time (s, ns): an in-place rewrite changes the change
+     /// time even when a tool restores the modification time.
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     unix: (u64, u64, i64, i64),
+ }
+ 
+@@ -720,7 +720,7 @@ fn content_matches(expected: &[u8], compressed: &[u8], what: &str) -> bool {
+ }
+ 
+ fn file_signature(metadata: &std::fs::Metadata) -> Option<FileSignature> {
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     let unix = {
+         use std::os::unix::fs::MetadataExt;
+         (metadata.ino(), metadata.dev(), metadata.ctime(), metadata.ctime_nsec())
+@@ -728,7 +728,7 @@ fn file_signature(metadata: &std::fs::Metadata) -> Option<FileSignature> {
+     Some(FileSignature {
+         len: metadata.len(),
+         modified: metadata.modified().ok()?,
+-        #[cfg(unix)]
++        #[cfg(all(unix, not(target_os = "aros")))]
+         unix,
+     })
+ }
+@@ -867,7 +867,7 @@ fn write_bundle_file(root: &Path, path: &Path, data: &[u8], fs: &dyn crate::atom
+         let candidate = parent.join(crate::atomic::temp_name(&name.to_string_lossy()));
+         let mut opts = std::fs::OpenOptions::new();
+         opts.write(true).create_new(true);
+-        #[cfg(unix)]
++        #[cfg(all(unix, not(target_os = "aros")))]
+         {
+             use std::os::unix::fs::OpenOptionsExt;
+             opts.mode(0o600);
+@@ -927,7 +927,7 @@ fn remove_bundle_file(root: &Path, path: &Path, gc: &BundleGc) -> Result<()> {
+     gc.remove(relative)
+ }
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ struct BundleGc {
+     root: rustix::fd::OwnedFd,
+     tiles: rustix::fd::OwnedFd,
+@@ -935,7 +935,7 @@ struct BundleGc {
+     composite: rustix::fd::OwnedFd,
+ }
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ fn gc_directory_flags() -> rustix::fs::OFlags {
+     use rustix::fs::OFlags;
+ 
+@@ -951,7 +951,7 @@ fn gc_directory_flags() -> rustix::fs::OFlags {
+     access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+ }
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ impl BundleGc {
+     fn new(root: &Path) -> Result<Self> {
+         use rustix::fs::{Mode, open, openat};
+@@ -981,12 +981,12 @@ impl BundleGc {
+     }
+ }
+ 
+-#[cfg(not(unix))]
++#[cfg(not(all(unix, not(target_os = "aros"))))]
+ struct BundleGc {
+     root: PathBuf,
+ }
+ 
+-#[cfg(not(unix))]
++#[cfg(not(all(unix, not(target_os = "aros"))))]
+ impl BundleGc {
+     fn new(root: &Path) -> Result<Self> {
+         Ok(Self { root: root.to_path_buf() })
+@@ -1610,7 +1610,7 @@ fn zip_save_leaves_the_full_composite_out_past_the_zip_limit() {
+     }
+ }
+ 
+-#[cfg(all(test, unix))]
++#[cfg(all(test, all(unix, not(target_os = "aros"))))]
+ #[test]
+ fn gc_pinned_directory_handles_resist_subdirectory_swap() {
+     use std::os::unix::fs::symlink;
+diff --git a/crates/io/src/lib.rs b/crates/io/src/lib.rs
+index b5d01f8cdf6db495a69eb92f73678da4a0975f68..1910faf6f6f6b2829a6df8da8990043605f92a19 100644
+--- a/crates/io/src/lib.rs
++++ b/crates/io/src/lib.rs
+@@ -46,7 +46,7 @@ pub mod comps_map;
+ pub mod doc_path;
+ pub mod effects_map;
+ pub mod export_estimate;
+-#[cfg(any(unix, windows))]
++#[cfg(any(unix, windows, target_os = "aros"))]
+ mod exr_native;
+ pub mod exr_parts;
+ mod flat;
+@@ -217,16 +217,16 @@ pub struct FileIdentity {
+     /// Last modification time.
+     pub modified: std::time::SystemTime,
+     /// Device holding the file (Unix).
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     pub dev: u64,
+     /// Inode of the file (Unix).
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     pub ino: u64,
+     /// Inode change time, seconds since the Unix epoch (Unix).
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     pub ctime_secs: i64,
+     /// Nanosecond part of [`Self::ctime_secs`] (Unix).
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     pub ctime_nanos: i64,
+ }
+ 
+@@ -256,12 +256,12 @@ impl FileIdentity {
+     fn of_metadata(metadata: &std::fs::Metadata) -> std::io::Result<Self> {
+         let len = metadata.len();
+         let modified = metadata.modified()?;
+-        #[cfg(unix)]
++        #[cfg(all(unix, not(target_os = "aros")))]
+         {
+             use std::os::unix::fs::MetadataExt;
+             Ok(Self { len, modified, dev: metadata.dev(), ino: metadata.ino(), ctime_secs: metadata.ctime(), ctime_nanos: metadata.ctime_nsec() })
+         }
+-        #[cfg(not(unix))]
++        #[cfg(not(all(unix, not(target_os = "aros"))))]
+         {
+             Ok(Self { len, modified })
+         }
+@@ -803,7 +803,7 @@ fn import_psd(
+ /// fails the open. A single-part flat scanline EXR is decoded one compression block at a time
+ /// into tiles, so its size is bounded by the tile budget (or the scratch disk), not by a
+ /// whole-file buffer and a decoded image. Other formats are read whole.
+-#[cfg(any(unix, windows))]
++#[cfg(any(unix, windows, target_os = "aros"))]
+ pub fn import_file_for_open_with(
+     name: &str,
+     path: &std::path::Path,
+@@ -826,7 +826,7 @@ pub fn import_file_for_open_with(
+ ///
+ /// A missing or unreadable metadata field fails the open instead of decoding under an identity
+ /// that cannot be verified.
+-#[cfg(any(unix, windows))]
++#[cfg(any(unix, windows, target_os = "aros"))]
+ pub fn import_file_for_open_verified(
+     name: &str,
+     path: &std::path::Path,
+@@ -849,7 +849,16 @@ pub fn import_file_for_open_verified(
+     }
+     // A duplicate of the same open file (not a fresh path lookup): the approval pause re-reads
+     // the identity from it after parsing, and never from a path that may point elsewhere now.
++    #[cfg(not(target_os = "aros"))]
+     let watch = source.file().try_clone().map_err(read_failed)?;
++    // AROS: the C library cannot duplicate a file handle (EINVAL), so the path is opened once more
++    // and must name the same file now: a file replaced in between is refused here.
++    #[cfg(target_os = "aros")]
++    let watch = std::fs::File::open(path).map_err(read_failed)?;
++    #[cfg(target_os = "aros")]
++    if FileIdentity::of_handle(&watch).map_err(read_failed)? != identity {
++        return Err(IoError::SourceChanged);
++    }
+     let mut magic = [0u8; 4];
+     let psd = !has_extension(name, photocraft_format::EXTENSION) && photocraft_psd::ReadAt::read_at(&source, 0, &mut magic).is_ok() && is_psd(&magic);
+     let result = if psd {
+@@ -932,7 +941,7 @@ pub(crate) fn import_source_with_limit(
+ }
+ 
+ /// [`import_file_for_open_with`] without the damage flag.
+-#[cfg(any(unix, windows))]
++#[cfg(any(unix, windows, target_os = "aros"))]
+ pub fn import_file(name: &str, path: &std::path::Path, opts: &ImportOptions, ctl: &photocraft_raster::Interrupt) -> Result<ImportResult, IoError> {
+     import_file_for_open_with(name, path, opts, ctl).map(|(result, _)| result)
+ }
+@@ -1552,7 +1561,7 @@ mod tests {
+         assert!(!super::is_psd(b"\0\xffKA"));
+     }
+ 
+-    #[cfg(any(unix, windows))]
++    #[cfg(any(unix, windows, target_os = "aros"))]
+     #[test]
+     fn verified_path_import_reads_a_flat_file_from_its_start() {
+         let dir = std::env::temp_dir().join(format!("photocraft-verified-png-{}", std::process::id()));
+@@ -1573,7 +1582,7 @@ mod tests {
+ 
+     /// The identity a verified open returns is the opened handle's, and a different inode with
+     /// identical content is refused with the dedicated reason before any pixel is decoded.
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     #[test]
+     fn verified_import_binds_the_decoded_handle_identity() {
+         let dir = std::env::temp_dir().join(format!("photocraft-io-verified-{}", std::process::id()));
+diff --git a/crates/plugins/Cargo.toml b/crates/plugins/Cargo.toml
+index a88b7711f34c3b8597f625b87779798929f3e72c..4186a756a0df095f4c05d5aabd533c8e4b943407 100644
+--- a/crates/plugins/Cargo.toml
++++ b/crates/plugins/Cargo.toml
+@@ -25,7 +25,7 @@ wasmi = { version = "2.0.0", default-features = false, features = ["std", "valid
+ rayon = { workspace = true }
+ 
+ # Opening a plug-in file without blocking on a FIFO (the flag constant only).
+-[target.'cfg(unix)'.dependencies]
++[target.'cfg(all(unix, not(target_os = "aros")))'.dependencies]
+ rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+ 
+ [dev-dependencies]
+diff --git a/crates/plugins/src/registry.rs b/crates/plugins/src/registry.rs
+index c819fb3de6b79501c9cfe41e8f54e66f11ecfac1..9060a0e299765b2f711a9bf639bb216973f237aa 100644
+--- a/crates/plugins/src/registry.rs
++++ b/crates/plugins/src/registry.rs
+@@ -55,7 +55,7 @@ pub fn revision() -> u64 {
+ }
+ 
+ /// Opens `path` for reading without waiting on a FIFO or device that has no writer.
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ fn open_regular(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+     use std::os::unix::fs::OpenOptionsExt;
+     // O_NONBLOCK: opening a writer-less FIFO read-only returns at once; the caller then sees it
+@@ -63,7 +63,7 @@ fn open_regular(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+     std::fs::OpenOptions::new().read(true).custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32).open(path)
+ }
+ 
+-#[cfg(not(unix))]
++#[cfg(not(all(unix, not(target_os = "aros"))))]
+ fn open_regular(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+     std::fs::File::open(path)
+ }
+diff --git a/crates/psd/src/lib.rs b/crates/psd/src/lib.rs
+index 5d0422f13a04361fdb88533a794741646a2296ba..029f6a06b1706b9ac452baf68aba7fb6ddeb5898 100644
+--- a/crates/psd/src/lib.rs
++++ b/crates/psd/src/lib.rs
+@@ -94,7 +94,7 @@ pub use layer::{BlendingRanges, ChannelData, LayerFlags, LayerInfo, LayerMask, L
+ pub use pixels::{GrayImage, Layer, RgbaImage};
+ pub use resources::{ImageResource, ResolutionInfo, ResourceData};
+ pub use rows::RowDecoder;
+-#[cfg(any(unix, windows))]
++#[cfg(any(unix, windows, target_os = "aros"))]
+ pub use source::FileSource;
+ pub use source::{ReadAt, Source, Stored};
+ pub use tagged::{BlockData, SectionDivider, SectionType, TaggedBlock};
+diff --git a/crates/psd/src/source.rs b/crates/psd/src/source.rs
+index e04e861a1fdb31f1a56d6bcd3aa796a571dde28a..a0cf230b6a6c07bc5911a7959443fae035ece810 100644
+--- a/crates/psd/src/source.rs
++++ b/crates/psd/src/source.rs
+@@ -74,19 +74,22 @@ impl<T: ReadAt + ?Sized> ReadAt for Arc<T> {
+ }
+ 
+ /// Largest single read from a [`FileSource`].
+-#[cfg(any(unix, windows))]
++#[cfg(any(unix, windows, target_os = "aros"))]
+ const MAX_READ: usize = 64 << 20;
+ 
+ /// An open file read at offsets (`pread` on Unix, `seek_read` on Windows), with its length taken
+ /// when it was opened. Reads from several threads at once need no lock.
+-#[cfg(any(unix, windows))]
++#[cfg(any(unix, windows, target_os = "aros"))]
+ #[derive(Debug)]
+ pub struct FileSource {
+     file: std::fs::File,
+     len: u64,
++    /// AROS has no positional read: one seek and read at a time.
++    #[cfg(target_os = "aros")]
++    seek: std::sync::Mutex<()>,
+ }
+ 
+-#[cfg(any(unix, windows))]
++#[cfg(any(unix, windows, target_os = "aros"))]
+ impl FileSource {
+     /// Opens `path` for reading.
+     pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
+@@ -96,7 +99,12 @@ impl FileSource {
+     /// Wraps an open file.
+     pub fn new(file: std::fs::File) -> std::io::Result<Self> {
+         let len = file.metadata()?.len();
+-        Ok(FileSource { file, len })
++        Ok(FileSource {
++            file,
++            len,
++            #[cfg(target_os = "aros")]
++            seek: std::sync::Mutex::new(()),
++        })
+     }
+ 
+     /// The file.
+@@ -105,7 +113,7 @@ impl FileSource {
+     }
+ }
+ 
+-#[cfg(any(unix, windows))]
++#[cfg(any(unix, windows, target_os = "aros"))]
+ impl ReadAt for FileSource {
+     fn len(&self) -> u64 {
+         self.len
+@@ -123,7 +131,7 @@ impl ReadAt for FileSource {
+         while done < n {
+             let Some(rest) = buf.get_mut(done..n.min(done + MAX_READ)) else { break };
+             let at = offset + done as u64;
+-            #[cfg(unix)]
++            #[cfg(all(unix, not(target_os = "aros")))]
+             let read = {
+                 use std::os::unix::fs::FileExt;
+                 self.file.read_at(rest, at)
+@@ -133,6 +141,12 @@ impl ReadAt for FileSource {
+                 use std::os::windows::fs::FileExt;
+                 self.file.seek_read(rest, at)
+             };
++            #[cfg(target_os = "aros")]
++            let read = {
++                use std::io::{Read, Seek};
++                let _one = self.seek.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++                (&self.file).seek(std::io::SeekFrom::Start(at)).and_then(|_| (&self.file).read(rest))
++            };
+             match read {
+                 Ok(0) => return Err(failed(std::io::ErrorKind::UnexpectedEof.into())),
+                 Ok(k) => done += k,
+@@ -251,7 +265,7 @@ mod tests {
+         assert_ne!(st.source, Source::new(vec![1u8, 2, 3, 4]));
+     }
+ 
+-    #[cfg(any(unix, windows))]
++    #[cfg(any(unix, windows, target_os = "aros"))]
+     #[test]
+     fn file_source_reads_at_offsets() {
+         use std::io::Write;
+diff --git a/crates/raster/Cargo.toml b/crates/raster/Cargo.toml
+index f319dcee81d02334ce54ea4f9e16d5e28d2010f3..5e79dfdbfe9d106c64cb179ced5c448f967fe4d0 100644
+--- a/crates/raster/Cargo.toml
++++ b/crates/raster/Cargo.toml
+@@ -25,7 +25,7 @@ sysinfo = { version = "=0.40.1", default-features = false, features = ["system"]
+ sysinfo = { version = "=0.40.1", default-features = false, features = ["system", "disk"] }
+ 
+ # statvfs on the scratch directory.
+-[target.'cfg(unix)'.dependencies]
++[target.'cfg(all(unix, not(target_os = "aros")))'.dependencies]
+ rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+ 
+ # Available physical memory and commit headroom (memory/system.rs) through winsafe's safe
+diff --git a/crates/raster/src/scratch.rs b/crates/raster/src/scratch.rs
+index cb0f898306cb55d51406aece0532c0e5555e4b5a..ee5abdc57491400d15fe98126c441d393d8e95a8 100644
+--- a/crates/raster/src/scratch.rs
++++ b/crates/raster/src/scratch.rs
+@@ -39,8 +39,12 @@ pub const IDLE_RELEASE_SECS: u64 = 2;
+ 
+ /// Starts the idle-release thread once (off wasm, where there are threads). If the thread
+ /// can't be spawned the pool still works; it is then released only by [`release`].
++///
++/// Not on AROS: its pthread library joins every thread when the program exits, and this one
++/// never ends, so no program that used the pool could exit. The pool is released by [`release`]
++/// there, as when the thread cannot be spawned.
+ fn start_idle_release() {
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+     {
+         static STARTED: std::sync::Once = std::sync::Once::new();
+         STARTED.call_once(|| {
+diff --git a/crates/raster/src/scratch_file.rs b/crates/raster/src/scratch_file.rs
+index b8797ccac383f51d6a49ba56e397aa3da83e6fd6..dc051aa9dd6afce9f5baaf47cdd486b8c11a6d07 100644
+--- a/crates/raster/src/scratch_file.rs
++++ b/crates/raster/src/scratch_file.rs
+@@ -228,7 +228,7 @@ pub(crate) fn open_private(dir: &Path) -> std::io::Result<(File, PathBuf, bool)>
+     let path = dir.join(format!("photocraft-{}-{n}.scratch", std::process::id()));
+     let mut options = std::fs::OpenOptions::new();
+     options.read(true).write(true).create_new(true);
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     {
+         use std::os::unix::fs::OpenOptionsExt;
+         options.mode(0o600);
+@@ -240,7 +240,7 @@ pub(crate) fn open_private(dir: &Path) -> std::io::Result<(File, PathBuf, bool)>
+         options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+     }
+     let file = options.open(&path)?;
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     reap_abandoned(dir, &file);
+     // Unix: the open handle keeps the inode; nothing is left behind at any exit. A
+     // filesystem that refuses the unlink keeps the name until drop or the next reap.
+@@ -252,7 +252,7 @@ pub(crate) fn open_private(dir: &Path) -> std::io::Result<(File, PathBuf, bool)>
+ }
+ 
+ /// Accept only the names we generate, never other temporary files or directories.
+-#[cfg(any(unix, test))]
++#[cfg(any(all(unix, not(target_os = "aros")), test))]
+ fn scratch_pid(name: &str) -> Option<u32> {
+     let (pid, nonce) = name.strip_prefix("photocraft-")?.strip_suffix(".scratch")?.split_once('-')?;
+     if pid.is_empty() || nonce.is_empty() || !pid.bytes().chain(nonce.bytes()).all(|b| b.is_ascii_digit()) {
+@@ -262,7 +262,7 @@ fn scratch_pid(name: &str) -> Option<u32> {
+     (pid > 0 && nonce.parse::<u128>().is_ok()).then_some(pid)
+ }
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ fn reap_abandoned(dir: &Path, own: &File) {
+     use std::os::unix::fs::MetadataExt;
+     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+@@ -276,7 +276,7 @@ fn reap_abandoned(dir: &Path, own: &File) {
+     reap_with(dir, metadata.uid(), |pid| system.process(Pid::from_u32(pid)).is_some());
+ }
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ fn reap_with(dir: &Path, uid: u32, live: impl Fn(u32) -> bool) {
+     use std::os::unix::fs::MetadataExt;
+     let Ok(entries) = std::fs::read_dir(dir) else { return };
+@@ -316,12 +316,12 @@ fn thread_slot() -> usize {
+     SLOT.with(|slot| *slot)
+ }
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ pub(crate) fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+     std::os::unix::fs::FileExt::write_all_at(file, data, offset)
+ }
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+     std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+ }
+@@ -354,12 +354,12 @@ pub(crate) fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) ->
+     Ok(())
+ }
+ 
+-#[cfg(not(any(unix, windows)))]
++#[cfg(not(any(all(unix, not(target_os = "aros")), windows)))]
+ pub(crate) fn write_all_at(_file: &File, _data: &[u8], _offset: u64) -> std::io::Result<()> {
+     Err(std::io::ErrorKind::Unsupported.into())
+ }
+ 
+-#[cfg(not(any(unix, windows)))]
++#[cfg(not(any(all(unix, not(target_os = "aros")), windows)))]
+ pub(crate) fn read_exact_at(_file: &File, _buf: &mut [u8], _offset: u64) -> std::io::Result<()> {
+     Err(std::io::ErrorKind::Unsupported.into())
+ }
+@@ -383,7 +383,7 @@ mod tests {
+         }
+     }
+ 
+-    #[cfg(any(unix, windows))]
++    #[cfg(any(all(unix, not(target_os = "aros")), windows))]
+     #[test]
+     fn abrupt_exit_does_not_leave_permanent_scratch_files() {
+         const CHILD_DIR: &str = "PHOTOCRAFT_SCRATCH_EXIT_TEST_DIR";
+@@ -405,7 +405,7 @@ mod tests {
+         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no scratch file outlives an exit without destructors");
+         let next = ScratchFile::create(&dir).unwrap();
+         // Unix unlinks the open file; Windows keeps the entry until the delete-on-close handle closes.
+-        let live_entries = if cfg!(unix) { 0 } else { 1 };
++        let live_entries = if cfg!(all(unix, not(target_os = "aros"))) { 0 } else { 1 };
+         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), live_entries, "a live scratch file is unlinked on Unix only");
+         next.write(b"still usable").unwrap();
+         drop(next);
+@@ -413,7 +413,7 @@ mod tests {
+         std::fs::remove_dir(dir).unwrap();
+     }
+ 
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     #[test]
+     fn unix_files_are_private_and_reaping_preserves_live_and_unrelated_files() {
+         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+diff --git a/crates/raster/src/spill.rs b/crates/raster/src/spill.rs
+index 2fc5707fa78dd747da82e54eade2cda3bdec599d..f97e8c338d80d550f295b750475c7b019520fec7 100644
+--- a/crates/raster/src/spill.rs
++++ b/crates/raster/src/spill.rs
+@@ -741,7 +741,7 @@ fn no_room(dir: &Path, cap: Option<u64>) -> String {
+ /// root reserve on Unix). `None` if the system can't say (the query failed, or it reports a total
+ /// of zero, as some FUSE and WebDAV mounts do), which disables only the free-space check, not
+ /// spilling; [`free_space_unmeasured`] tells the user.
+-#[cfg(any(unix, windows))]
++#[cfg(any(all(unix, not(target_os = "aros")), windows))]
+ fn free_space(dir: &Path) -> Option<(u64, u64)> {
+     let dir = std::fs::canonicalize(dir).ok()?;
+     let (available, total) = volume_space(&dir)?;
+@@ -750,13 +750,13 @@ fn free_space(dir: &Path) -> Option<(u64, u64)> {
+ 
+ /// A zero total means the system could not say (a failed query, or a mount that reports no
+ /// capacity); treating that as an empty disk would pause spilling, so it counts as unknown.
+-#[cfg(any(unix, windows))]
++#[cfg(any(all(unix, not(target_os = "aros")), windows))]
+ fn known_space(available: u64, total: u64) -> Option<(u64, u64)> {
+     (total != 0).then_some((available, total))
+ }
+ 
+ /// (available, total) bytes of the volume holding `dir`, from `statvfs`.
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aros")))]
+ fn volume_space(dir: &Path) -> Option<(u64, u64)> {
+     let vfs = rustix::io::retry_on_intr(|| rustix::fs::statvfs(dir)).ok()?;
+     Some((vfs.f_bavail.saturating_mul(vfs.f_frsize), vfs.f_blocks.saturating_mul(vfs.f_frsize)))
+@@ -820,12 +820,12 @@ fn with_purgeable_space(dir: &Path, available: u64, total: u64) -> u64 {
+ #[cfg(target_os = "macos")]
+ const PURGEABLE_WAIT: Duration = Duration::from_millis(500);
+ 
+-#[cfg(all(any(unix, windows), not(target_os = "macos")))]
++#[cfg(all(any(all(unix, not(target_os = "aros")), windows), not(target_os = "macos")))]
+ fn with_purgeable_space(_dir: &Path, available: u64, _total: u64) -> u64 {
+     available
+ }
+ 
+-#[cfg(not(any(unix, windows)))]
++#[cfg(not(any(all(unix, not(target_os = "aros")), windows)))]
+ fn free_space(_dir: &Path) -> Option<(u64, u64)> {
+     None
+ }
+@@ -1271,14 +1271,14 @@ mod tests {
+         }
+     }
+ 
+-    #[cfg(any(unix, windows))]
++    #[cfg(any(all(unix, not(target_os = "aros")), windows))]
+     #[test]
+     fn free_space_of_a_missing_directory_is_unknown() {
+         let missing = std::env::temp_dir().join(format!("photocraft-missing-{}", std::process::id()));
+         assert_eq!(free_space(&missing), None);
+     }
+ 
+-    #[cfg(any(unix, windows))]
++    #[cfg(any(all(unix, not(target_os = "aros")), windows))]
+     #[test]
+     fn a_volume_with_no_total_is_unknown() {
+         assert_eq!(known_space(0, 0), None);
+diff --git a/crates/raster/src/stage_file.rs b/crates/raster/src/stage_file.rs
+index aff858c279cd1dee7b5932319f0e061711053b9b..3e558e31ecca3815bee4461de2d3520294c7ca62 100644
+--- a/crates/raster/src/stage_file.rs
++++ b/crates/raster/src/stage_file.rs
+@@ -133,7 +133,7 @@ mod tests {
+     fn appends_read_back_and_leave_nothing_behind() {
+         let dir = std::env::temp_dir().join(format!("pc-stage-{}", std::process::id()));
+         let stage = StageFile::create(&dir).unwrap();
+-        #[cfg(unix)]
++        #[cfg(all(unix, not(target_os = "aros")))]
+         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the stage file is unlinked while open");
+         let parts: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 1000 + usize::from(i)]).collect();
+         let offsets: Vec<u64> = std::thread::scope(|s| {

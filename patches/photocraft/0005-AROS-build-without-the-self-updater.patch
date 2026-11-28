@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tomaszstaniak <68373859+tomaszstaniak@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 09:55:14 +0100
+Subject: [PATCH] AROS: build without the self-updater
+
+Releases for AROS come through the AROS package catalogue, and the
+updater's HTTPS stack has no AROS build. As on the web, the update check
+and its window are left out (updates_ui, UPDATE_APP); the Cargo part is in
+the AROS host commit.
+---
+ crates/ui-egui/src/lib.rs        |  2 +-
+ crates/ui-egui/src/updates_ui.rs | 42 +++++++++++++++++---------------
+ 2 files changed, 23 insertions(+), 21 deletions(-)
+
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 7a56e9b703d8ce8bfcff233cac6b00f75628cd65..8b18e92c516e03c6ae08ed3066fd5743f8fb226f 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -11,7 +11,7 @@
+ 
+ /// PhotoCraft as craft-update knows it, with its 128 px icon and accent colour: the update
+ /// prompt shows both, and an AppImage's menu entry gets the icon.
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
+     icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.photocraft.png")),
+     accent: Some([0x2f, 0x7b, 0xf5]),
+diff --git a/crates/ui-egui/src/updates_ui.rs b/crates/ui-egui/src/updates_ui.rs
+index ee4489e4a6b75e5a0a05615422554dd644337c27..d81224118a10ed71c03ad77b3e06363a6f8443a0 100644
+--- a/crates/ui-egui/src/updates_ui.rs
++++ b/crates/ui-egui/src/updates_ui.rs
+@@ -1,4 +1,6 @@
+-//! One background check at startup and a non-modal window for release information.
++//! One background check at startup and a non-modal window for release information. Not on
++//! AROS, where releases come through the AROS package catalogue: as on the web, there is no
++//! self-update and no window.
+ 
+ use photocraft_engine::updates_cmds::Status;
+ use serde_json::Value;
+@@ -9,13 +11,13 @@ pub(crate) struct Runtime {
+     startup_checked: bool,
+     notified_version: Option<String>,
+     /// The startup prompt and the self-update behind it (desktop).
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+     updater: craft_update::updater::Updater,
+     /// What the last self-update came to, shown in the result window until it is closed.
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+     last_update: craft_update::updater::Status,
+     /// The check running was asked for with Help ▸ Check for Updates.
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+     requested: bool,
+ }
+ 
+@@ -24,18 +26,18 @@ impl Default for Runtime {
+         Self {
+             startup_checked: false,
+             notified_version: None,
+-            #[cfg(not(target_arch = "wasm32"))]
++            #[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+             updater: craft_update::updater::Updater::new(&crate::UPDATE_APP, photocraft_engine::build_info::VERSION),
+-            #[cfg(not(target_arch = "wasm32"))]
++            #[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+             last_update: craft_update::updater::Status::Idle,
+-            #[cfg(not(target_arch = "wasm32"))]
++            #[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+             requested: false,
+         }
+     }
+ }
+ 
+ /// The release the engine found, as `craft-update` knows it.
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+ fn release_of(found: &photocraft_engine::updates_cmds::Release) -> craft_update::Release {
+     craft_update::Release {
+         tag: format!("v{}", found.version),
+@@ -62,7 +64,7 @@ pub(crate) fn check(app: &mut PhotocraftApp, _ctx: &egui::Context, params: Value
+         // A release the user dismissed is offered again by a manual check.
+         app.updates_rt.notified_version = None;
+         // The window shows this check from now on.
+-        #[cfg(not(target_arch = "wasm32"))]
++        #[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+         {
+             app.updates_rt.requested = true;
+             app.updates_rt.updater.dismiss_status();
+@@ -76,7 +78,7 @@ pub(crate) fn check(app: &mut PhotocraftApp, _ctx: &egui::Context, params: Value
+ }
+ 
+ pub(crate) fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+     if let Some(read) = app.services.last_update.take() {
+         use craft_update::updater::Status as Shown;
+         app.updates_rt.last_update = match read() {
+@@ -95,7 +97,7 @@ pub(crate) fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
+     {
+         app.updates_rt.notified_version = Some(release.version.clone());
+         app.ui.updates_open = true;
+-        #[cfg(not(target_arch = "wasm32"))]
++        #[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+         {
+             let updater = &mut app.updates_rt.updater;
+             updater.offer(release_of(release));
+@@ -106,7 +108,7 @@ pub(crate) fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
+             }
+         }
+     }
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+     if !matches!(app.session.updates.status, Status::Checking) {
+         app.updates_rt.requested = false;
+     }
+@@ -124,10 +126,10 @@ pub(crate) fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
+     }
+ }
+ 
+-#[cfg(target_arch = "wasm32")]
++#[cfg(any(target_arch = "wasm32", target_os = "aros"))]
+ pub(crate) fn show(_app: &mut PhotocraftApp, _ctx: &egui::Context) {}
+ 
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+ pub(crate) fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
+     let mut download: Option<String> = None;
+     {
+@@ -172,7 +174,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
+ /// What the open result window shows: the updater's answer to a manual check (an update installing
+ /// or ready, or a version the launcher keeps), else the last self-update's outcome, else the
+ /// engine's check.
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+ fn shown_status(app: &PhotocraftApp) -> craft_update::updater::Status {
+     use craft_update::updater::Status as Shown;
+     let updater = app.updates_rt.updater.status();
+@@ -189,7 +191,7 @@ fn shown_status(app: &PhotocraftApp) -> craft_update::updater::Status {
+ 
+ /// The engine's check state as the result dialog shows it. An available release goes to the
+ /// startup prompt, so the dialog draws nothing for it.
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+ fn check_status(status: &Status) -> craft_update::updater::Status {
+     use craft_update::updater::Status as Shown;
+     match status {
+@@ -314,7 +316,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+     fn startup_update_prompt_appears_and_can_be_dismissed() {
+         let (mut app, _, sender) = app();
+         let ctx = egui::Context::default();
+@@ -337,7 +339,7 @@ mod tests {
+         assert!(app.updates_rt.updater.prompt_open());
+     }
+ 
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+     fn press_escape(app: &mut PhotocraftApp, ctx: &egui::Context) {
+         let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+         let mut output = ctx.run_ui(egui::RawInput { events: vec![escape], ..Default::default() }, |ui| show(app, ui.ctx()));
+@@ -345,7 +347,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+     fn the_last_update_opens_the_result_window_once_until_it_is_closed() {
+         use craft_update::updater::Status as Shown;
+         let (mut app, _, _) = app();
+@@ -364,7 +366,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(any(target_arch = "wasm32", target_os = "aros")))]
+     fn a_failed_update_is_reported_until_a_manual_check_replaces_it() {
+         use craft_update::updater::Status as Shown;
+         let (mut app, calls, _) = app();

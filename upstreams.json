@@ -2,21 +2,39 @@
   "repositories": {
     "photocraft": {
       "url": "https://github.com/storytold/photocraft.git",
-      "commit": "c450e755aed5e77fa6d4de7f04996085f5871085",
+      "commit": "45066c48292e92229ada3459a83453439514c83d",
       "license": "MIT OR Apache-2.0",
-      "role": "build source; patches/photocraft/series applies to it"
+      "role": "build source (tag v0.23.1, 2026-11-12); patches/photocraft/series applies in order",
+      "tag": "v0.23.1",
+      "note": "previous base: 0.7.0 c450e755aed5e77fa6d4de7f04996085f5871085 (series 0001-0027 and the pc.py tools until 2026-11-28, in git history; released as v0.7.0-preview5)"
     },
-    "aros-ports": {
-      "url": "https://github.com/aros-development-team/ports.git",
-      "commit": "93bdd123b7440881befe399b48a8fd4db5cd4f32",
-      "license": "per port; graphics/photocraft/photocraft-aros declares the PhotoCraft workspace licence",
-      "role": "origin of patches 0001 (photocraft-0.7.0-aros.diff) and 0002 (photocraft-aros); used only to check them"
+    "storytold-egui": {
+      "url": "https://github.com/storytold/egui.git",
+      "commit": "6d518fc799681571963842f95b55a6b68431b15a",
+      "license": "MIT OR Apache-2.0",
+      "role": "egui/eframe/egui-winit/egui_glow 0.37.0 as locked by PhotoCraft v0.23.1; AROS patches via egui-aros",
+      "prepared_by": "egui-aros"
+    },
+    "storytold-winit": {
+      "url": "https://github.com/storytold/winit.git",
+      "commit": "a517b3846ee8457d84ee4975110bfda6797c44dc",
+      "license": "Apache-2.0",
+      "role": "winit 0.30.13 fork as locked by PhotoCraft v0.23.1; contrib AROS backend applied via egui-aros",
+      "prepared_by": "egui-aros"
     },
     "egui-aros": {
       "url": "https://github.com/tomaszstaniak/egui-aros.git",
-      "commit": "95ae1edc8c246c7194cb9e1506bc3fdb951879e8",
+      "commit": "0fd7c5e3e3892b53bb59653db7af1f054b810398",
+      "branch": "egui-0.37",
       "license": "MIT OR Apache-2.0",
-      "role": "shared egui integration for AROS (window, input, CPU renderer, ASL); set egui_aros in local.json to a clone of it; scripts vendor this commit and its crate patches for the build"
+      "role": "shared GUI integration (egui 0.37); consumed through its ea.py vendor, never copied",
+      "note": "branch egui-0.37 with rfd and arboard for AROS (2026-11-23)"
+    },
+    "craft-fonts": {
+      "url": "https://github.com/storytold/craft-fonts.git",
+      "commit": "b076417b5880bd4154bd22f00695b1d28c6bea83",
+      "license": "repository Apache-2.0; fonts under their own licences",
+      "role": "font data, the commit PhotoCraft 0.23.1's CI embeds; the build embeds the set named in scripts/port.json craft_fonts"
     }
   }
 }

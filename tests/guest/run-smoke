@@ -1,0 +1,67 @@
+.KEY RUNDIR/A
+.BRA [
+.KET ]
+; PhotoCraft smoke run: CLI, MCP, two GUI starts, a scripted edit saved and read back.
+; Unpack the payload to RAM:pc, then: Execute RAM:pc/run-smoke <results directory>
+FailAt 21
+Protect RAM:pc/photocraft-cli +e
+Protect RAM:pc/PhotoCraft +e
+SetEnv RUST_LOG info
+SetEnv PHOTOCRAFT_LOG_TASKS 1
+Echo "start" >[RUNDIR]/start.txt
+RAM:pc/photocraft-cli --version >[RUNDIR]/cli-version.txt
+Echo $RC >[RUNDIR]/cli-version.rc
+RAM:pc/photocraft-cli info RAM:pc/layered-64x48.psd >[RUNDIR]/cli-info.txt
+Echo $RC >[RUNDIR]/cli-info.rc
+RAM:pc/photocraft-cli convert RAM:pc/layered-64x48.psd RAM:pc/flat.png >[RUNDIR]/cli-convert.txt
+Echo $RC >[RUNDIR]/cli-convert.rc
+RAM:pc/photocraft-cli run RAM:pc/grid-32x24.png --cmd image.adjustments.invert --out RAM:pc/inverted.png >[RUNDIR]/cli-run.txt
+Echo $RC >[RUNDIR]/cli-run.rc
+; Save over the file just written: an existing destination must be replaced.
+RAM:pc/photocraft-cli run RAM:pc/inverted.png --cmd image.adjustments.invert --out RAM:pc/inverted.png --in-place >[RUNDIR]/cli-run2.txt
+Echo $RC >[RUNDIR]/cli-run2.rc
+RAM:pc/photocraft-cli info RAM:pc/inverted.png >[RUNDIR]/cli-info2.txt
+Echo $RC >[RUNDIR]/cli-info2.rc
+MakeDir RAM:pc/mcp
+Copy RAM:pc/layered-64x48.psd RAM:pc/mcp/
+Copy RAM:pc/grid-32x24.png RAM:pc/outside.png
+RAM:pc/photocraft-cli mcp --automation-read-root RAM:pc/mcp --automation-write-root RAM:pc/mcp <RAM:pc/mcp-in.txt >[RUNDIR]/cli-mcp.txt
+Echo $RC >[RUNDIR]/cli-mcp.rc
+List RAM:pc/mcp >[RUNDIR]/mcp-list.txt
+Echo "cli done" >[RUNDIR]/cli-done.txt
+; GUI: version, a start with a file, an empty one, and the scripted edit.
+RAM:pc/PhotoCraft --version >[RUNDIR]/gui-version.txt
+Echo $RC >[RUNDIR]/gui-version.rc
+Avail FLUSH >[RUNDIR]/avail0.txt
+SetEnv PHOTOCRAFT_LOG RAM:pc/log-1.txt
+RAM:pc/PhotoCraft --window 900x600 --screenshot RAM:pc/shot1.png --screenshot-frames 20 RAM:pc/layered-64x48.psd
+Echo $RC >[RUNDIR]/shot1.rc
+Avail FLUSH >[RUNDIR]/avail1.txt
+SetEnv PHOTOCRAFT_LOG RAM:pc/log-2.txt
+RAM:pc/PhotoCraft --window 900x600 --screenshot RAM:pc/shot2.png --screenshot-frames 12
+Echo $RC >[RUNDIR]/shot2.rc
+Avail FLUSH >[RUNDIR]/avail2.txt
+SetEnv PHOTOCRAFT_LOG RAM:pc/log-3.txt
+RAM:pc/PhotoCraft --window 900x600 --test-steps RAM:pc/steps.json RAM:pc/layered-64x48.psd
+Echo $RC >[RUNDIR]/steps.rc
+Avail FLUSH >[RUNDIR]/avail3.txt
+RAM:pc/photocraft-cli info RAM:pc/gui-saved.psd >[RUNDIR]/gui-saved-info.txt
+Echo $RC >[RUNDIR]/gui-saved-info.rc
+RAM:pc/photocraft-cli convert RAM:pc/gui-saved.psd RAM:pc/gui-saved.png >[RUNDIR]/gui-saved-convert.txt
+Echo $RC >[RUNDIR]/gui-saved-convert.rc
+UnSetEnv PHOTOCRAFT_LOG
+List RAM:pc ALL >[RUNDIR]/list.txt
+Copy RAM:pc/flat.png [RUNDIR]/flat.png
+Copy RAM:pc/inverted.png [RUNDIR]/inverted.png
+Copy RAM:pc/mcp/mcp-out.png [RUNDIR]/mcp-out.png
+Copy RAM:pc/gui-saved.psd [RUNDIR]/gui-saved.psd
+Copy RAM:pc/gui-saved.png [RUNDIR]/gui-saved.png
+Copy RAM:pc/shot1.png [RUNDIR]/shot1.png
+Copy RAM:pc/shot2.png [RUNDIR]/shot2.png
+Copy RAM:pc/steps-a.png [RUNDIR]/steps-a.png
+Copy RAM:pc/steps-b.png [RUNDIR]/steps-b.png
+Copy RAM:pc/log-1.txt [RUNDIR]/log-1.txt
+Copy RAM:pc/log-2.txt [RUNDIR]/log-2.txt
+Copy RAM:pc/log-3.txt [RUNDIR]/log-3.txt
+Copy RAM:pc/PhotoCraftData/preferences.json [RUNDIR]/preferences.json
+Echo "done" >[RUNDIR]/done.txt

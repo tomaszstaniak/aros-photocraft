@@ -1,0 +1,24 @@
+.KEY RUNDIR/A
+.BRA [
+.KET ]
+; PhotoCraft with OpenGL forced: a screenshot start and the scripted session.
+; Unpack the payload to RAM:pc, then: Execute RAM:pc/run-gpu <results directory>
+FailAt 21
+Protect RAM:pc/photocraft-cli +e
+Protect RAM:pc/PhotoCraft +e
+SetEnv RUST_LOG info
+SetEnv PHOTOCRAFT_LOG RAM:pc/gpu-1.txt
+RAM:pc/PhotoCraft --gui-renderer GPU --window 900x600 --screenshot RAM:pc/gpu-shot.png --screenshot-frames 6 RAM:pc/layered-64x48.psd
+Echo $RC >[RUNDIR]/gpu-shot.rc
+SetEnv PHOTOCRAFT_LOG RAM:pc/gpu-2.txt
+RAM:pc/PhotoCraft --gui-renderer GPU --window 900x600 --test-steps RAM:pc/steps-gpu.json RAM:pc/layered-64x48.psd
+Echo $RC >[RUNDIR]/gpu-steps.rc
+UnSetEnv PHOTOCRAFT_LOG
+RAM:pc/photocraft-cli info RAM:pc/gpu-saved.psd >[RUNDIR]/gpu-saved-info.txt
+Echo $RC >[RUNDIR]/gpu-saved-info.rc
+Copy RAM:pc/gpu-shot.png [RUNDIR]/gpu-shot.png
+Copy RAM:pc/gpu-steps-b.png [RUNDIR]/gpu-steps-b.png
+Copy RAM:pc/gpu-saved.psd [RUNDIR]/gpu-saved.psd
+Copy RAM:pc/gpu-1.txt [RUNDIR]/gpu-1.txt
+Copy RAM:pc/gpu-2.txt [RUNDIR]/gpu-2.txt
+Echo "done" >[RUNDIR]/done.txt

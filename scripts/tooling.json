@@ -1,0 +1,8 @@
+{
+  "comment": "The shared Craft port tools this repository runs through scripts/craft.py: a commit of egui-aros and the content hash of its tools/craft. See that directory's README.",
+  "url": "https://github.com/tomaszstaniak/egui-aros.git",
+  "commit": "afd16ef7a51b8c3754dca8779cf5718e46f85af7",
+  "path": "tools/craft",
+  "tree_sha256": "d92d5fc31df6bdaa92b635d6c84e6edfc2e1a13a112bc1f7aa6b5fa0bea110af",
+  "local_key": "egui_aros"
+}

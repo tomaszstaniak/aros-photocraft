@@ -1,0 +1,6 @@
+[
+  {"frame": 4, "run": "image.adjustments.invert"},
+  {"frame": 6, "pick": ["/RAM/pc/gpu-saved.psd"], "run": "file.saveAs"},
+  {"frame": 12, "screenshot": "/RAM/pc/gpu-steps-b.png"},
+  {"frame": 14, "quit": true}
+]

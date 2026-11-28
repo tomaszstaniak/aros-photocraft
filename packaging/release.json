@@ -1,23 +1,22 @@
 {
-  "title": "PhotoCraft 0.7.0 AROS ABIv11 preview 1",
-  "version": "0.7.0",
-  "label": "preview1",
-  "archive": "PhotoCraft-0.7.0-preview1.x86_64-aros-v11.zip",
-  "source_archive": "PhotoCraft-0.7.0-preview1-source.zip",
-  "release_notes": "RELEASE-NOTES-0.7.0-preview1.md",
+  "name": "PhotoCraft",
+  "version": "0.23.1",
+  "release": "0.23.1",
+  "revision": 1,
+  "upstream_version": "0.23.1 (tag v0.23.1, 45066c48)",
   "drawer": "PhotoCraft",
-  "stack": 4000000,
-  "build": {
-    "abi": "x86_64 ABIv11",
-    "features": [
-      "--no-default-features",
-      "--features",
-      "photocraft-cli/mcp"
-    ],
-    "panic": "unwind"
-  },
+  "stack": 16777216,
+  "tooltypes": [
+    "GUI_RENDERER=AUTO"
+  ],
   "icon_source": "work:assets/app-icon/hicolor/64x64/apps/ai.storyteller.photocraft.png",
-  "photocraft_notices": [
+  "source_archive": "PhotoCraft-0.23.1-r1-source.zip",
+  "source_archive_exclude": [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "project.json"
+  ],
+  "notices": [
     "LICENSE-MIT",
     "LICENSE-APACHE",
     "NOTICE",
@@ -29,12 +28,71 @@
     "assets/icons/LICENSE-lucide.txt",
     "assets/icons/LICENSE-noun-magnetic-lasso.txt",
     "assets/icons/LICENSE-symmetry-axes.txt",
-    "crates/ui-egui/src/i18n/LICENSE-translations.txt",
+    "crates/algo/data/LICENSE-libfacedetection.txt",
     "crates/ui-egui/src/LICENSE-solarized.txt"
   ],
-  "source_archive_exclude": [
-    "AGENTS.md",
-    "CLAUDE.md"
+  "targets": {
+    "aros-x86_64-abiv11-pc": {
+      "system": "AROS x86_64, ABIv11 distributions",
+      "sdk": "x86_64 ABIv11 SDK (deadwood2/AROS)",
+      "notice": "notices/aros-x86_64-abiv11-pc.txt",
+      "build": {
+        "lto": "fat",
+        "panic": "unwind",
+        "features": []
+      },
+      "limitations": [
+        "- OpenGL: AROS One 1.3 has only Mesa's software renderer, so AUTO uses CPU",
+        "  there. GPU works with it but draws a frame in seconds; use it only to try."
+      ]
+    },
+    "aros-x86_64-abiv1-pc": {
+      "system": "AROS x86_64, mainline ABIv1 (nightly 2026-11-24 or later)",
+      "sdk": "x86_64 mainline ABIv1 SDK of nightly 2026-11-24",
+      "notice": "notices/aros-x86_64-abiv1-pc.txt",
+      "build": {
+        "lto": "fat",
+        "panic": "abort",
+        "features": []
+      },
+      "limitations": [
+        "- AUTO uses CPU on this system: a program that has opened OpenGL leaves its",
+        "  log file in use after it ends, and the Shell it ran in stops redirecting",
+        "  the output of later programs (seen on nightly 2026-11-10). GPU opens",
+        "  OpenGL all the same. Hardware OpenGL drivers have not been tested."
+      ]
+    },
+    "aros-aarch64-abiv1-raspi": {
+      "system": "AROS on Raspberry Pi, AArch64 ABIv1 (nightly 2026-11-24 or later)",
+      "sdk": "Raspberry Pi AArch64 ABIv1 SDK of nightly 2026-11-24",
+      "notice": "notices/aros-aarch64-abiv1-raspi.txt",
+      "build": {
+        "lto": "fat",
+        "panic": "abort",
+        "features": []
+      },
+      "limitations": [
+        "- OpenGL has not been tested on Pi hardware, so AUTO uses CPU. GPU opens",
+        "  OpenGL; save your work before you try it.",
+        "- Tested in an emulator only, not on a physical Raspberry Pi."
+      ]
+    }
+  },
+  "limitations": [
+    "- No printing: export to PDF or to pictures instead.",
+    "- The interface is in English only.",
+    "- The processor composites the document (the GPU canvas has no AROS",
+    "  backend). Large documents, filters and changes of the whole window are",
+    "  slow on slow machines and in emulators.",
+    "- Fonts for Japanese, Korean and Chinese are not built in.",
+    "- photocraft-cli mcp: the drawers given with --automation-read-root and",
+    "  --automation-write-root are checked by name; a link inside them that",
+    "  the file system does not report as one is followed. --bridge and the",
+    "  control port (--control) are not available.",
+    "- The clipboard, keyboard layouts other than the US one and a start from",
+    "  Workbench have not been tested on AROS in this release.",
+    "- No automatic updates: install new versions with the AROS package manager",
+    "  or by unpacking the new archive."
   ],
   "notice_renames": {
     "assets/icons/LICENSE-noun-magnetic-lasso.txt": "assets/icons/LICENSE-noun-lasso.txt"

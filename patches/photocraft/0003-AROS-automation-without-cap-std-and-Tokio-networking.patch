@@ -1,0 +1,422 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tomaszstaniak <68373859+tomaszstaniak@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 09:55:14 +0100
+Subject: [PATCH] AROS: automation without cap-std and Tokio networking
+
+cap-std (through rustix) and Tokio's networking (mio, socket2) have no
+AROS backend. On AROS the workspace uses plain_dir, a stand-in for the
+part of cap-std it needs over std::fs paths: requests are still checked by
+the workspace's rules (relative, `/` only, no `..`, `.`, `:` or empty
+parts), and each existing component that the file system reports as a
+link is refused. That is a check before the operation, not confinement.
+Roots and absolute requests that start with a volume or assign
+(`Work:Images`) are taken as absolute. rmcp's transport-io is left out
+(the server reads and writes through serve_io), and the bridge to a
+running app refuses before anything is sent. Other targets are unchanged.
+---
+ crates/automation/Cargo.toml       |  15 ++-
+ crates/automation/src/args.rs      |   2 +-
+ crates/automation/src/bridge.rs    |  11 ++
+ crates/automation/src/files.rs     |   4 +-
+ crates/automation/src/lib.rs       |   2 +
+ crates/automation/src/plain_dir.rs | 155 +++++++++++++++++++++++++++++
+ crates/automation/src/security.rs  |   6 +-
+ crates/automation/src/workspace.rs |  26 +++--
+ 8 files changed, 205 insertions(+), 16 deletions(-)
+ create mode 100644 crates/automation/src/plain_dir.rs
+
+diff --git a/crates/automation/Cargo.toml b/crates/automation/Cargo.toml
+index bbc0aa6bb6c495229a3301e4980ee6adb4b961d9..a2bcbeb2f7911ce2affe816da5d59b8be51275d7 100644
+--- a/crates/automation/Cargo.toml
++++ b/crates/automation/Cargo.toml
+@@ -29,15 +29,14 @@ photocraft-engine = { workspace = true }
+ serde = { workspace = true }
+ serde_json = { workspace = true }
+ thiserror = { workspace = true }
+-rmcp = { version = "3.5", default-features = false, features = ["server", "macros", "transport-io"] }
+-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "sync", "net", "io-util", "time"] }
++rmcp = { version = "3.5", default-features = false, features = ["server", "macros"] }
++tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "sync", "io-util", "time"] }
+ base64 = "0.23"
+ schemars = "1"
+ getrandom = { workspace = true }
+ # HMAC-SHA256 for the control channel's challenge authentication: the token never crosses the wire (NV-6).
+ hmac = "0.12"
+ sha2 = "0.10"
+-cap-std = "4"
+ clap = { workspace = true }
+ 
+ # Optional native GPU rendering backend
+@@ -45,6 +44,16 @@ photocraft-gpu = { workspace = true, optional = true }
+ wgpu = { version = "30", default-features = false, features = ["std", "wgsl"], optional = true }
+ pollster = { version = "1", optional = true }
+ 
++# AROS: no cap-std (its rustix has no AROS backend); `plain_dir` stands in for the part of it
++# the workspace uses.
++[target.'cfg(not(target_os = "aros"))'.dependencies]
++cap-std = "4"
++# AROS: no Tokio networking, which rmcp's `transport-io` also turns on (mio and socket2 have no
++# AROS backend). The MCP server reads and writes through `serve_io`, which needs neither; the
++# bridge refuses there (`bridge.rs`).
++rmcp = { version = "3.5", default-features = false, features = ["transport-io"] }
++tokio = { version = "1", features = ["net"] }
++
+ [dev-dependencies]
+ photocraft-color = { workspace = true }
+ photocraft-geom = { workspace = true }
+diff --git a/crates/automation/src/args.rs b/crates/automation/src/args.rs
+index 3d382ef4c0ad2c4292d4ecb5883e114de08d6bdb..fa478ff6ecef33ce40e8c6cd1c7f6f9f4147e622 100644
+--- a/crates/automation/src/args.rs
++++ b/crates/automation/src/args.rs
+@@ -147,7 +147,7 @@ mod tests {
+         }
+     }
+ 
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     #[test]
+     fn non_unicode_root_paths_are_preserved_without_lossy_conversion() {
+         use clap::Parser;
+diff --git a/crates/automation/src/bridge.rs b/crates/automation/src/bridge.rs
+index 78e136150c1f875cbf162fadcc188ed8c37715ec..7ebcb1f5d70d09d8b0daa3a2999444bc3acfaaf5 100644
+--- a/crates/automation/src/bridge.rs
++++ b/crates/automation/src/bridge.rs
+@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
+ 
+ use serde_json::{Value, json};
+ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
++#[cfg(not(target_os = "aros"))]
+ use tokio::net::TcpStream;
+ use tokio::sync::Mutex;
+ 
+@@ -25,7 +26,12 @@ use crate::security::{
+     AUTH_METHOD, CHALLENGE_METHOD, IO_TIMEOUT, MAX_REQUEST_BYTES, ProofRole, generate_nonce, handshake_proof, is_hex256, proof_matches, validate_token,
+ };
+ 
++#[cfg(not(target_os = "aros"))]
+ type Conn = (BufReader<tokio::net::tcp::OwnedReadHalf>, tokio::net::tcp::OwnedWriteHalf);
++/// AROS: Tokio's networking (mio, socket2) has no AROS backend, so there is no connection to
++/// hold; [`BridgeClient::attempt`] refuses before anything is sent.
++#[cfg(target_os = "aros")]
++type Conn = (BufReader<tokio::io::Empty>, tokio::io::Sink);
+ 
+ /// Reconnect before sending when the cached connection has been idle this long: the app
+ /// drops idle control connections after [`IO_TIMEOUT`], and reconnecting before the send
+@@ -133,6 +139,11 @@ impl BridgeClient {
+             // The request below goes to a fresh socket, not one the app may have dropped.
+             *guard = None;
+         }
++        #[cfg(target_os = "aros")]
++        if guard.is_none() {
++            return Err(Failure::NotSent(format!("cannot connect to {}: the bridge to a running PhotoCraft is not available on AROS", self.addr)));
++        }
++        #[cfg(not(target_os = "aros"))]
+         if guard.is_none() {
+             let s = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(self.socket))
+                 .await
+diff --git a/crates/automation/src/files.rs b/crates/automation/src/files.rs
+index 1913566f4a8199df0dafee7392c73717e3ccb2b6..1910ff0051d03e617fccdd301ec112b2736b30f2 100644
+--- a/crates/automation/src/files.rs
++++ b/crates/automation/src/files.rs
+@@ -46,7 +46,7 @@ pub fn open_with_options(path: &Path, opts: &photocraft_io::ImportOptions) -> Re
+     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+     // A PSD/PSB is parsed from the open file (channel data read as it is decoded), so a CLI
+     // convert or info of a 2 GB file does not hold the file in memory next to the document.
+-    #[cfg(any(unix, windows))]
++    #[cfg(any(unix, windows, target_os = "aros"))]
+     {
+         let r = photocraft_io::import_file(&name, path, opts, &photocraft_raster::Interrupt::NONE).map_err(|e| match e {
+             photocraft_io::IoError::Read(msg) => AutomationError::Io(msg),
+@@ -54,7 +54,7 @@ pub fn open_with_options(path: &Path, opts: &photocraft_io::ImportOptions) -> Re
+         })?;
+         Ok(Opened { document: r.document, warnings: r.warnings, source_read_only: r.source_read_only })
+     }
+-    #[cfg(not(any(unix, windows)))]
++    #[cfg(not(any(unix, windows, target_os = "aros")))]
+     {
+         let bytes = photocraft_format::read_file(path).map_err(|e| AutomationError::Io(format!("{}: {e}", path.display())))?;
+         open_bytes_with_options(&name, &bytes, opts)
+diff --git a/crates/automation/src/lib.rs b/crates/automation/src/lib.rs
+index e6d99e07c8ba2f33756a76bf3a668335fffec0f9..e0b387c6f100712300d2599efd4126c03f6a3353 100644
+--- a/crates/automation/src/lib.rs
++++ b/crates/automation/src/lib.rs
+@@ -21,6 +21,8 @@ pub mod bridge;
+ pub mod budgets;
+ pub mod files;
+ pub mod headless;
++#[cfg(target_os = "aros")]
++mod plain_dir;
+ pub mod rpc;
+ pub mod security;
+ pub mod server;
+diff --git a/crates/automation/src/plain_dir.rs b/crates/automation/src/plain_dir.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a56be642f39f89ba7b5fb281844d93d39c7251b2
+--- /dev/null
++++ b/crates/automation/src/plain_dir.rs
+@@ -0,0 +1,155 @@
++//! AROS: the part of `cap-std` that [`crate::workspace`] uses, over plain `std::fs` paths.
++//!
++//! cap-std needs rustix, which has no AROS backend, and AROS has no `openat` family to hold a
++//! directory as a capability. A [`Dir`] here is the root's path. Every request is resolved below
++//! it only after the workspace's own checks ([`crate::workspace`] accepts relative, `/`-separated
++//! paths without `..`, `.`, `:` or empty components), and each existing component on the way is
++//! refused when the file system reports it as a link. That is a check before the operation, not
++//! confinement: a link made in between is followed, and so is any AmigaDOS link a handler does
++//! not report as one.
++
++use std::io;
++use std::path::{Component, Path, PathBuf};
++
++/// Stand-in for cap-std's ambient authority token: opening a root is trusted configuration.
++pub struct AmbientAuthority(());
++
++pub fn ambient_authority() -> AmbientAuthority {
++    AmbientAuthority(())
++}
++
++/// An open file; `into_std` gives the `std` file, as cap-std's does.
++pub struct File(std::fs::File);
++
++impl File {
++    pub fn into_std(self) -> std::fs::File {
++        self.0
++    }
++
++    pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
++        self.0.metadata()
++    }
++
++    pub fn sync_all(&self) -> io::Result<()> {
++        self.0.sync_all()
++    }
++}
++
++impl io::Read for File {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        self.0.read(buf)
++    }
++}
++
++impl io::Write for File {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        self.0.write(buf)
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        self.0.flush()
++    }
++}
++
++#[derive(Clone, Debug)]
++pub struct OpenOptions(std::fs::OpenOptions);
++
++impl OpenOptions {
++    pub fn new() -> Self {
++        Self(std::fs::OpenOptions::new())
++    }
++
++    pub fn read(&mut self, on: bool) -> &mut Self {
++        self.0.read(on);
++        self
++    }
++
++    pub fn write(&mut self, on: bool) -> &mut Self {
++        self.0.write(on);
++        self
++    }
++
++    pub fn create_new(&mut self, on: bool) -> &mut Self {
++        self.0.create_new(on);
++        self
++    }
++}
++
++/// A directory, held as its path.
++pub struct Dir {
++    path: PathBuf,
++}
++
++fn refused(what: &Path) -> io::Error {
++    io::Error::new(io::ErrorKind::PermissionDenied, format!("`{}` is a link; links are not followed below an automation root", what.display()))
++}
++
++impl Dir {
++    pub fn open_ambient_dir(path: &Path, _: AmbientAuthority) -> io::Result<Self> {
++        if !std::fs::metadata(path)?.is_dir() {
++            return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("`{}` is not a directory", path.display())));
++        }
++        Ok(Self { path: path.to_path_buf() })
++    }
++
++    /// `relative` below this directory. Only plain names are accepted, and an existing component
++    /// that is a link is refused (the last one too unless `last_may_be_link`).
++    fn below(&self, relative: &Path, last_may_be_link: bool) -> io::Result<PathBuf> {
++        let mut path = self.path.clone();
++        let count = relative.components().count();
++        for (i, component) in relative.components().enumerate() {
++            let Component::Normal(name) = component else {
++                return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("`{}` is not a plain relative path", relative.display())));
++            };
++            path.push(name);
++            if i + 1 == count && last_may_be_link {
++                break;
++            }
++            match std::fs::symlink_metadata(&path) {
++                Ok(meta) if meta.file_type().is_symlink() => return Err(refused(relative)),
++                Ok(_) => {}
++                // A missing component ends what can be checked; the operation reports it.
++                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
++                Err(e) => return Err(e),
++            }
++        }
++        Ok(path)
++    }
++
++    pub fn open<P: AsRef<Path>>(&self, relative: P) -> io::Result<File> {
++        std::fs::File::open(self.below(relative.as_ref(), false)?).map(File)
++    }
++
++    pub fn open_with<P: AsRef<Path>>(&self, relative: P, options: &OpenOptions) -> io::Result<File> {
++        options.0.open(self.below(relative.as_ref(), false)?).map(File)
++    }
++
++    pub fn open_dir<P: AsRef<Path>>(&self, relative: P) -> io::Result<Self> {
++        let path = self.below(relative.as_ref(), false)?;
++        if !std::fs::metadata(&path)?.is_dir() {
++            return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("`{}` is not a directory", relative.as_ref().display())));
++        }
++        Ok(Self { path })
++    }
++
++    pub fn metadata<P: AsRef<Path>>(&self, relative: P) -> io::Result<std::fs::Metadata> {
++        std::fs::metadata(self.below(relative.as_ref(), false)?)
++    }
++
++    pub fn symlink_metadata<P: AsRef<Path>>(&self, relative: P) -> io::Result<std::fs::Metadata> {
++        std::fs::symlink_metadata(self.below(relative.as_ref(), true)?)
++    }
++
++    /// Replaces a file at `to` the way `rename` does on this system.
++    pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(&self, from: P, to_dir: &Dir, to: Q) -> io::Result<()> {
++        std::fs::rename(self.below(from.as_ref(), true)?, to_dir.below(to.as_ref(), true)?)
++    }
++
++    pub fn remove_file<P: AsRef<Path>>(&self, relative: P) -> io::Result<()> {
++        std::fs::remove_file(self.below(relative.as_ref(), true)?)
++    }
++
++    pub fn create_dir_all<P: AsRef<Path>>(&self, relative: P) -> io::Result<()> {
++        std::fs::create_dir_all(self.below(relative.as_ref(), false)?)
++    }
++}
+diff --git a/crates/automation/src/security.rs b/crates/automation/src/security.rs
+index 481ff3d1c0125a073211b51b18d5e5cd6309ec7a..dc5620fd01ad38f9832047862079fcbfa5e1acd8 100644
+--- a/crates/automation/src/security.rs
++++ b/crates/automation/src/security.rs
+@@ -250,7 +250,7 @@ fn read_token_file(path: &Path) -> Result<String, AutomationError> {
+     if !meta.is_file() {
+         return Err(AutomationError::Io(format!("{}: control token file is not a regular file", path.display())));
+     }
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     {
+         use std::os::unix::fs::MetadataExt;
+         if meta.mode() & 0o077 != 0 {
+@@ -273,7 +273,7 @@ fn create_token_file(path: &Path, token: &str) -> Result<(), AutomationError> {
+     }
+     let mut options = OpenOptions::new();
+     options.write(true).create_new(true);
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     {
+         use std::os::unix::fs::OpenOptionsExt;
+         options.mode(0o600);
+@@ -674,7 +674,7 @@ mod tests {
+         sender.join().unwrap();
+     }
+ 
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aros")))]
+     #[test]
+     fn an_existing_token_file_must_be_owner_only() {
+         use std::os::unix::fs::PermissionsExt;
+diff --git a/crates/automation/src/workspace.rs b/crates/automation/src/workspace.rs
+index a08715e436c95a5a256fb17401535661acf33981..f85c9bc279d76135a0d6a48c58f3c77cf9a61f43 100644
+--- a/crates/automation/src/workspace.rs
++++ b/crates/automation/src/workspace.rs
+@@ -4,8 +4,10 @@ use std::io::{Read, Write};
+ use std::path::{Component, Components, Path, PathBuf, Prefix};
+ use std::sync::Arc;
+ 
+-use cap_std::ambient_authority;
+-use cap_std::fs::{Dir, OpenOptions};
++#[cfg(target_os = "aros")]
++use crate::plain_dir::{self as cap_fs, Dir, OpenOptions, ambient_authority};
++#[cfg(not(target_os = "aros"))]
++use cap_std::{ambient_authority, fs as cap_fs, fs::Dir, fs::OpenOptions};
+ use photocraft_format::atomic::RenameRetry;
+ use serde_json::Value;
+ 
+@@ -79,7 +81,7 @@ impl AuthorizedWorkspace {
+         Ok((bytes, save_path))
+     }
+ 
+-    fn open_read(&self, path: &str) -> Result<(cap_std::fs::File, &RootCapability), AutomationError> {
++    fn open_read(&self, path: &str) -> Result<(cap_fs::File, &RootCapability), AutomationError> {
+         if self.read.is_empty() {
+             return Err(AutomationError::BadRequest(format!("{DENIED}: read authority is absent")));
+         }
+@@ -186,7 +188,7 @@ impl AuthorizedWorkspace {
+         let written = opened.and_then(|file| {
+             let mut file = file.into_std();
+             write(&mut file)?;
+-            #[cfg(unix)]
++            #[cfg(all(unix, not(target_os = "aros")))]
+             {
+                 use std::os::fd::AsFd;
+                 // Best effort, and only when there is a file being replaced: a save still
+@@ -207,7 +209,7 @@ impl AuthorizedWorkspace {
+         }
+         cleanup.armed = false;
+         // Flush the directory entry (Unix); best effort, the new bytes are already in place.
+-        #[cfg(unix)]
++        #[cfg(all(unix, not(target_os = "aros")))]
+         {
+             let dir = if parent.as_os_str().is_empty() { PathBuf::from(".") } else { parent };
+             if let Ok(d) = root.dir.open(&dir) {
+@@ -285,7 +287,10 @@ fn open_root(path: &Path, authority: &str, opened: &[RootCapability]) -> Result<
+     }
+     // Windows absolute() removes parent components. Keep an absolute launch spelling intact:
+     // only that trusted prefix is exempt from request traversal checks, never its suffix.
+-    let configured_path = if path.is_absolute() {
++    // AROS: a name that starts with a volume or assign (`Work:Images`) is absolute already, and
++    // std, which knows only a leading `/`, would put the current directory in front of it.
++    let volume = cfg!(target_os = "aros") && path.to_str().and_then(|p| p.split('/').next()).is_some_and(|first| first.contains(':'));
++    let configured_path = if path.is_absolute() || volume {
+         path.to_path_buf()
+     } else {
+         std::path::absolute(path).map_err(|e| AutomationError::Io(format!("cannot resolve automation {authority} root `{}`: {e}", path.display())))?
+@@ -297,6 +302,11 @@ fn open_root(path: &Path, authority: &str, opened: &[RootCapability]) -> Result<
+         return Ok(root.clone());
+     }
+     // Resolve trusted configuration once, before opening that exact directory as a capability.
++    // AROS: the configured spelling as it is; DOS resolves it, and std has no canonical form
++    // for AmigaDOS names.
++    #[cfg(target_os = "aros")]
++    let absolute = configured_path.clone();
++    #[cfg(not(target_os = "aros"))]
+     let absolute =
+         std::fs::canonicalize(path).map_err(|e| AutomationError::Io(format!("cannot resolve automation {authority} root `{}`: {e}", path.display())))?;
+     let dir = Dir::open_ambient_dir(&absolute, ambient_authority())
+@@ -493,7 +503,9 @@ fn request_path(raw: &str, root: Option<&RootCapability>) -> Result<PathBuf, Aut
+ /// beneath a matching root is an error. Never turn either into a relative lookup.
+ fn scoped_path(raw: &str, root: &RootCapability) -> Result<Option<PathBuf>, AutomationError> {
+     let path = Path::new(raw);
+-    if !path.is_absolute() {
++    // AROS: `Work:Images/a.png` names a volume or assign, and is absolute there.
++    let volume = cfg!(target_os = "aros") && raw.split('/').next().is_some_and(|first| first.contains(':'));
++    if !path.is_absolute() && !volume {
+         return relative_path(raw).map(Some);
+     }
+     // Prefer the trusted launch spelling: it can itself contain `..`. Only that

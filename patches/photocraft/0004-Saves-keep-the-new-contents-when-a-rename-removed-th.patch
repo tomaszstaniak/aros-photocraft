@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tomaszstaniak <68373859+tomaszstaniak@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 09:55:14 +0100
+Subject: [PATCH] Saves keep the new contents when a rename removed the old
+ file and failed
+
+On AROS the C library's rename() replaces an existing destination in two
+steps: DeleteFile() of the destination, then Rename()
+(compiler/crt/stdc/rename.c). If the second step fails, the temporary file
+holds the only copy of the document, and the error path removed it: both
+the old file and the new contents were lost.
+
+atomic_write and the automation workspace's write keep the temporary file
+when the destination existed before the rename and is gone after a failed
+one, and the error names the file. Where rename() replaces atomically the
+condition never holds. A unit test injects a rename that deletes the
+destination and then fails.
+---
+ crates/automation/src/workspace.rs |  9 +++++++++
+ crates/format/src/atomic.rs        | 11 +++++++++++
+ crates/format/src/atomic/tests.rs  | 18 ++++++++++++++++++
+ 3 files changed, 38 insertions(+)
+
+diff --git a/crates/automation/src/workspace.rs b/crates/automation/src/workspace.rs
+index f85c9bc279d76135a0d6a48c58f3c77cf9a61f43..9b5bc3abdae9dd513a369e24eb92476149ade891 100644
+--- a/crates/automation/src/workspace.rs
++++ b/crates/automation/src/workspace.rs
+@@ -205,6 +205,15 @@ impl AuthorizedWorkspace {
+         });
+         let renamed = written.and_then(|()| photocraft_format::atomic::retry_rename(RenameRetry::platform(), || rename_in(root, &tmp, &relative)));
+         if let Err(e) = renamed {
++            // On AROS replacing is delete-then-rename (see photocraft_format::atomic): when the
++            // previous file is already gone, the temporary file is the only copy; keep it.
++            if exists && root.dir.symlink_metadata(&relative).is_err() {
++                cleanup.armed = false;
++                return Err(AutomationError::Io(format!(
++                    "cannot write {path}: {e}; the previous file was removed and the new contents are in {}",
++                    tmp.display()
++                )));
++            }
+             return Err(file_error("write", path, e));
+         }
+         cleanup.armed = false;
+diff --git a/crates/format/src/atomic.rs b/crates/format/src/atomic.rs
+index 6f3c99acb26b22a4aeb35f25dd2173d48f45d658..740a39c7cdb5512ce91ff051726389838cce1e48 100644
+--- a/crates/format/src/atomic.rs
++++ b/crates/format/src/atomic.rs
+@@ -21,6 +21,9 @@
+ //! - **Network shares (macOS):** `sync_all` asks for a full flush to the disk's platters
+ //!   (`F_FULLFSYNC`), which SMB shares and some virtual file systems refuse while a plain `fsync`
+ //!   works. [`sync_file`] falls back to the plain one there (#1336).
++//! - **AROS:** the C library's `rename()` deletes an existing destination and then renames
++//!   (`compiler/crt/stdc/rename.c`), so replacing a file is two steps. If the second fails, the
++//!   temporary file holds the only copy of the document: it is kept and the error names it.
+ //! - **Hidden flags (network shares):** the temporary file's name never starts with a dot. An SMB
+ //!   server that hides dot files marks one hidden when it is created, the mark survives the
+ //!   rename, and the saved document then doesn't show in Finder (#11624). See [`temp_name`].
+@@ -359,6 +362,14 @@ fn replace_with(fs: &dyn AtomicFs, retry: RenameRetry, path: &Path, follow: bool
+     // plain rename, with nothing to preserve.
+     let swap = || if replacing { fs.replace_existing(&tmp, &target) } else { fs.rename(&tmp, &target) };
+     if let Err(e) = retry_rename(retry, swap) {
++        // A rename that removed the destination before failing (AROS, see the module docs) left
++        // the new bytes only in the temporary file.
++        if replacing && !target.exists() {
++            return Err(io::Error::new(
++                e.kind(),
++                format!("cannot save {}: {e}; the previous file was removed and the new contents are in {}", path.display(), tmp.display()),
++            ));
++        }
+         let _ = fs.remove(&tmp);
+         return Err(rename_error(e, path));
+     }
+diff --git a/crates/format/src/atomic/tests.rs b/crates/format/src/atomic/tests.rs
+index 1cebacd0504116d36fbd86d03e2531b2d699b08c..558aabd8a91b548041bbc37d18558e8043e42b64 100644
+--- a/crates/format/src/atomic/tests.rs
++++ b/crates/format/src/atomic/tests.rs
+@@ -45,6 +45,8 @@ struct Faulty {
+     /// with this raw OS error, or with this kind.
+     fail_sync_dir: Option<Result<i32, io::ErrorKind>>,
+     synced: Cell<u32>,
++    /// Delete the destination, then fail the rename (AROS's two-step `rename()` failing halfway).
++    delete_then_fail: bool,
+ }
+ 
+ impl AtomicFs for Faulty {
+@@ -61,6 +63,10 @@ impl AtomicFs for Faulty {
+         if let Some(kind) = self.fail_rename {
+             return Err(io::Error::new(kind, "injected rename failure"));
+         }
++        if self.delete_then_fail {
++            std::fs::remove_file(to)?;
++            return Err(io::Error::other("injected: rename failed after deleting the destination"));
++        }
+         if self.locked_renames.get() > 0 {
+             self.locked_renames.set(self.locked_renames.get() - 1);
+             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected: sharing violation"));
+@@ -838,3 +844,15 @@ fn temp_owner_takes_only_a_file_part_temp_name_writes() {
+     }
+ }
+ 
++#[test]
++fn a_rename_that_removed_the_destination_keeps_the_new_contents() {
++    let d = TempDir::new("delete-then-fail");
++    let target = d.0.join("doc.pcraft");
++    std::fs::write(&target, ORIGINAL).unwrap();
++    let fs = Faulty { delete_then_fail: true, ..Default::default() };
++    let err = atomic_write_with(&fs, NO_RETRY, &target, b"new document").unwrap_err();
++    let kept: Vec<_> = std::fs::read_dir(&d.0).unwrap().flatten().map(|e| e.path()).collect();
++    assert_eq!(kept.len(), 1, "{kept:?}");
++    assert_eq!(std::fs::read(&kept[0]).unwrap(), b"new document");
++    assert!(err.to_string().contains(&kept[0].display().to_string()), "{err}");
++}

@@ -1,0 +1,37 @@
+.KEY RUNDIR/A,MACHINE/A
+.BRA [
+.KET ]
+; Upgrade check with apkg from local indexes, everything under RAM:. Payload in RAM:ctest: apkg,
+; old.zip + idx-old.json (PhotoCraft 0.7.0 preview 5, the published release), pc.zip + idx.json
+; (the new package), layered-64x48.psd, steps-pkg.json, steps-pkg2.json, run-use.
+; Execute RAM:ctest/run-upgrade <results directory> <machine name>
+FailAt 21
+Protect RAM:ctest/apkg +e
+MakeDir RAM:pk
+MakeDir RAM:pk/cache
+Copy RAM:ctest/old.zip RAM:pk/cache/photocraft.zip
+RAM:ctest/apkg --root RAM:pk --machine [MACHINE] --index RAM:ctest/idx-old.json install photocraft --yes >[RUNDIR]/old-install.txt
+Echo $RC >[RUNDIR]/old-install.rc
+Stack 4000000
+SetEnv RUST_LOG info
+RAM:pk/PhotoCraft/photocraft-cli info RAM:ctest/layered-64x48.psd >[RUNDIR]/old-cli.txt
+Echo $RC >[RUNDIR]/old-cli.rc
+RAM:pk/PhotoCraft/PhotoCraft --screenshot RAM:ctest/old.png RAM:ctest/layered-64x48.psd
+Echo $RC >[RUNDIR]/old-gui.rc
+; A file of the user's own in the data folder: it must survive the upgrade.
+Echo "kept by the upgrade" >RAM:pk/PhotoCraft/PhotoCraftData/user-note.txt
+List RAM:pk/PhotoCraft/PhotoCraftData ALL >[RUNDIR]/data-before.txt
+Copy RAM:pk/PhotoCraft/PhotoCraftData/preferences.json [RUNDIR]/old-preferences.json
+Copy RAM:ctest/pc.zip RAM:pk/cache/photocraft.new.zip
+RAM:ctest/apkg --root RAM:pk --machine [MACHINE] --index RAM:ctest/idx.json outdated >[RUNDIR]/outdated.txt
+RAM:ctest/apkg --root RAM:pk --machine [MACHINE] --index RAM:ctest/idx.json upgrade photocraft --yes >[RUNDIR]/upgrade.txt
+Echo $RC >[RUNDIR]/upgrade.rc
+RAM:ctest/apkg --root RAM:pk --machine [MACHINE] --index RAM:ctest/idx.json verify photocraft >[RUNDIR]/verify.txt
+Echo $RC >[RUNDIR]/verify.rc
+List RAM:pk/PhotoCraft ALL >[RUNDIR]/after-upgrade.txt
+Type RAM:pk/PhotoCraft/PhotoCraftData/user-note.txt >[RUNDIR]/user-note-after.txt
+Execute RAM:ctest/run-use [RUNDIR]
+RAM:ctest/apkg --root RAM:pk --machine [MACHINE] --index RAM:ctest/idx.json remove photocraft --yes >[RUNDIR]/remove.txt
+Echo $RC >[RUNDIR]/remove.rc
+List RAM:pk ALL >[RUNDIR]/after-remove.txt
+Echo "done" >[RUNDIR]/upgrade-done.txt

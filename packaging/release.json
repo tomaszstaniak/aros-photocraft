@@ -2,7 +2,8 @@
   "name": "PhotoCraft",
   "version": "0.23.1",
   "release": "0.23.1",
-  "revision": 1,
+  "revision": 2,
+  "revision_programs": "rebuilt",
   "upstream_version": "0.23.1 (tag v0.23.1, 45066c48)",
   "drawer": "PhotoCraft",
   "stack": 16777216,
@@ -10,7 +11,7 @@
     "GUI_RENDERER=AUTO"
   ],
   "icon_source": "work:assets/app-icon/hicolor/64x64/apps/ai.storyteller.photocraft.png",
-  "source_archive": "PhotoCraft-0.23.1-r1-source.zip",
+  "source_archive": "PhotoCraft-0.23.1-r2-source.zip",
   "source_archive_exclude": [
     "AGENTS.md",
     "CLAUDE.md",

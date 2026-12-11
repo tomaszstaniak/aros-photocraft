@@ -24,11 +24,11 @@
     },
     "egui-aros": {
       "url": "https://github.com/tomaszstaniak/egui-aros.git",
-      "commit": "0fd7c5e3e3892b53bb59653db7af1f054b810398",
+      "commit": "795115d1e3f907189dba190bc25c404708c5d6b3",
       "branch": "egui-0.37",
       "license": "MIT OR Apache-2.0",
       "role": "shared GUI integration (egui 0.37); consumed through its ea.py vendor, never copied",
-      "note": "branch egui-0.37 with rfd and arboard for AROS (2026-11-23)"
+      "note": "branch egui-0.37: OpenGL textures within the driver limit (2026-12-11)"
     },
     "craft-fonts": {
       "url": "https://github.com/storytold/craft-fonts.git",

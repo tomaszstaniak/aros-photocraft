@@ -8,9 +8,14 @@
   "checked_date": "2026-11-02",
   "checked_upstream_scope": "Verified remote HEAD identity; this metadata review did not rebuild or exhaustively diff current pthread.",
   "validation": "Existing patch headers document historical old-v11 reproduction and runtime checks. No build/runtime repeated during metadata cleanup; no new v1 qualification.",
-  "next_action": "Retain only for consumers of the old-v11 SDK; check current v11 before retiring it. No duplicate mainline submission.",
+  "next_action": "No v11 system submission, fix or backport is planned (user decision reaffirmed 2026-11-11). Preserve these historical compatibility patches for existing application builds; do not requalify them for v11 upstream. Any independently reproduced v1 defect belongs to a separate mainline record.",
   "canonical_fix_id": "pthread-v11-detach-after-finish",
   "consumer_series_sha256": "029b4aa6a8cc681c1dd6a35f523f3dee92512ee9a29589a809506ac8d7d34e98",
   "canonical_owner_id": "pthread-v11-compat-photocraft",
-  "record_role": "canonical"
+  "record_role": "canonical",
+  "v11_submission_disposition": {
+    "state": "not-planned",
+    "date": "2026-11-11",
+    "reason": "User policy: maintain applications on v11; no v11 system submissions, fixes or backports."
+  }
 }

@@ -1,6 +1,6 @@
 id              = "photocraft"
 version         = "0.23.1"
-revision        = 1
+revision        = 2
 summary         = "Image editor: layers, masks, painting, adjustments, PSD and other image files"
 category        = "graphics/edit"
 license         = "MIT OR Apache-2.0"
@@ -51,8 +51,8 @@ id   = "datatypes.library"
 
 [source]
 repository = "https://github.com/tomaszstaniak/aros-photocraft"
-revision   = "v0.23.1-r1"
-archive    = "PhotoCraft-0.23.1-r1-source.zip"
+revision   = "v0.23.1-r2"
+archive    = "PhotoCraft-0.23.1-r2-source.zip"
 built_with = "x86_64 ABIv11, GCC 10.5.0, Rust nightly 1.100 (rust-aros), egui 0.37 through egui-aros"
 
 [launch]

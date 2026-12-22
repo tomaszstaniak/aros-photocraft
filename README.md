@@ -4,19 +4,19 @@ An AROS port of [PhotoCraft](https://github.com/storytold/photocraft), an image 
 
 ## Download and run
 
-[Download 0.23.1](https://github.com/tomaszstaniak/aros-photocraft/releases/tag/v0.23.1-r1) for one of these systems, or install `photocraft` with arospkg:
+[Download 0.23.1 (revision 2)](https://github.com/tomaszstaniak/aros-photocraft/releases/tag/v0.23.1-r2) for one of these systems, or install `photocraft` with arospkg:
 
 | Package | System |
 |---|---|
-| `PhotoCraft-0.23.1-r1-aros-x86_64-abiv11-pc.zip` | AROS x86_64, ABIv11 distributions |
-| `PhotoCraft-0.23.1-r1-aros-x86_64-abiv1-pc.zip` | AROS x86_64, mainline ABIv1 (nightly 2026-11-24 or later) |
-| `PhotoCraft-0.23.1-r1-aros-aarch64-abiv1-raspi.zip` | AROS on Raspberry Pi, AArch64 ABIv1 (nightly 2026-11-24 or later) |
+| `PhotoCraft-0.23.1-r2-aros-x86_64-abiv11-pc.zip` | AROS x86_64, ABIv11 distributions |
+| `PhotoCraft-0.23.1-r2-aros-x86_64-abiv1-pc.zip` | AROS x86_64, mainline ABIv1 (nightly 2026-11-24 or later) |
+| `PhotoCraft-0.23.1-r2-aros-aarch64-abiv1-raspi.zip` | AROS on Raspberry Pi, AArch64 ABIv1 (nightly 2026-11-24 or later) |
 
 Each package runs only on the system it was built for and includes PhotoCraft and `photocraft-cli`. Unpack the archive anywhere writable and double-click the PhotoCraft icon; from a Shell, run `PhotoCraft [file]`. The program takes the stack it needs itself. `ReadMe.txt` in the drawer describes installation, the command line, the clipboard and the interface renderer.
 
 ## Known limitations
 
-There is no printing, the interface is in English only, and the processor composites the document, so large documents are slow on slow machines and in emulators. The Raspberry Pi build was tested only in an emulator. The [release notes](docs/releases/v0.23.1-r1.md) list the rest.
+There is no printing, the interface is in English only, and the processor composites the document, so large documents are slow on slow machines and in emulators. The Raspberry Pi build was tested only in an emulator. The [release notes](packaging/RELEASE-NOTES.md) list the rest.
 
 ## Build from source
 
